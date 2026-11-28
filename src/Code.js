@@ -393,6 +393,52 @@ function fail(error) {
 
 // ---------------------------------------------------------------- mail
 
+// Operator-only probe. Kept out of normal doAsk, doAnswer, and polling.
+function runGmailBridgePreview() {
+  if (getProp('GMAIL_GAS_BRIDGE_MODE') !== 'fixture') throw new Error('Gmail bridge preview is disabled');
+  const endpoint = getProp('GMAIL_GAS_URL');
+  const token = getProp('GMAIL_GAS_API_TOKEN');
+  if (typeof endpoint !== 'string' || !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint) ||
+      typeof token !== 'string' || token.length < 32 || token.length > 512) {
+    throw new Error('Gmail bridge preview configuration is incomplete');
+  }
+  const id = 'bridge-smoke';
+  const round = 1;
+  const fetchFixture = (action, fields = {}) => {
+    try {
+      const response = UrlFetchApp.fetch(endpoint, {
+        method: 'post',
+        contentType: 'text/plain;charset=UTF-8',
+        payload: JSON.stringify({ action, id, round, ...fields, token }),
+        muteHttpExceptions: true,
+      });
+      if (response.getResponseCode() !== 200) throw new Error();
+      const text = response.getContentText();
+      if (!text || text.length > 10000) throw new Error();
+      const result = JSON.parse(text);
+      if (result.ok !== true || result.mode !== 'fixture') throw new Error();
+      return result;
+    } catch {
+      // Do not show the URL, token, or remote response in the Apps Script logs.
+      throw new Error('Gmail bridge fixture request failed');
+    }
+  };
+  const send = fetchFixture('bridge_preview_send', { message: 'Fictional Gmail bridge check' });
+  if (send.sent !== false || send.ref !== 'fixture-send:bridge-smoke:1') {
+    throw new Error('Gmail bridge did not confirm a simulated send');
+  }
+  const result = fetchFixture('bridge_preview_replies');
+  if (!Array.isArray(result.replies) || result.replies.length !== 1 ||
+      result.replies[0]?.id !== 'fixture-reply:bridge-smoke:1' ||
+      !String(result.replies[0].subject).startsWith(subjectTagOf(id))) {
+    throw new Error('Gmail bridge returned an unexpected fixture reply');
+  }
+  const outcome = { ok: true, mode: 'fixture', sent: false, replies: 1 };
+  // An editor run surfaces only this fixed status. No request credentials or content.
+  console.log('GMAIL_BRIDGE_FIXTURE_OK');
+  return outcome;
+}
+
 function subjectFor(id, prompt) {
   const firstLine = String(prompt).split('\n')[0].slice(0, 50);
   return `[ai-gas:${id}] ${firstLine}`;
@@ -1112,4 +1158,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, findThreads, latestClaudeMessage, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL };
+export { runGmailBridgePreview, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, findThreads, latestClaudeMessage, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL };

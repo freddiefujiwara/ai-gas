@@ -75,3 +75,7 @@ already set). Set the remaining properties by hand: `ALLOWED_EMAIL`,
 - CI deploys branch pushes to the staging project and `main` to
   production (secrets: `CLASPRC_JSON`, `DEPLOYMENT_ID`,
   `STAGING_SCRIPT_ID`, `STAGING_DEPLOYMENT_ID`).
+
+## Gmail bridge staging preview
+
+For the manual, synthetic-only smoke test, configure the ai-gas staging script with `GMAIL_GAS_BRIDGE_MODE=fixture`, the verified gmail-gas staging web app URL in `GMAIL_GAS_URL`, and a matching `GMAIL_GAS_API_TOKEN` in Script Properties. In gmail-gas staging, set `BRIDGE_MODE=fixture` and use its own `API_TOKEN`. Run `runGmailBridgePreview()` from the Apps Script editor and look for `GMAIL_BRIDGE_FIXTURE_OK`. Do not put secrets in source, URLs, or logs. Normal Muse sending and polling are not switched by this test.
