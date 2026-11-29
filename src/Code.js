@@ -491,11 +491,6 @@ function findThreads(id) {
   return GmailApp.search(subjectTagOf(id), 0, THREAD_SEARCH_LIMIT);
 }
 
-function findThread(id) {
-  const threads = findThreads(id);
-  return threads.length > 0 ? threads[0] : null;
-}
-
 // The newest message from Claude across every thread carrying the
 // tag, or null when Muse has not replied yet. Replying to THIS
 // message is what pins the recipient to Muse: a bare thread reply

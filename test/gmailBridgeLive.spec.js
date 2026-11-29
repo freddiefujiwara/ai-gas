@@ -15,6 +15,7 @@ let sheets;
 let sentMail;
 let uuidCounter;
 let bridgeHandler;
+let bridgeHttpStatus;
 let bridgeCalls;
 let createdFiles;
 
@@ -48,6 +49,7 @@ beforeEach(() => {
   sentMail = [];
   uuidCounter = 0;
   bridgeCalls = [];
+  bridgeHttpStatus = 200;
   createdFiles = [];
   bridgeHandler = (body) => {
     if (body.action === 'bridge_send') return { ok: true, mode: 'live', sent: true, ref: 'live-send:t1' };
@@ -135,7 +137,7 @@ beforeEach(() => {
       expect(body.token).toBe(BRIDGE_TOKEN);
       bridgeCalls.push(body);
       const result = bridgeHandler(body);
-      return { getResponseCode: () => 200, getContentText: () => JSON.stringify(result) };
+      return { getResponseCode: () => bridgeHttpStatus, getContentText: () => JSON.stringify(result) };
     }),
   };
   global.Logger = { log: vi.fn() };
@@ -174,6 +176,34 @@ describe('live gmail bridge routing', () => {
     bridgeHandler = () => ({ ok: false, error: 'delivery_unconfirmed' });
     const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
     expect(res.ok).toBe(false);
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+  });
+
+  it('fails the ask and stores nothing when the bridge is not configured', () => {
+    delete props.GMAIL_GAS_URL;
+    const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('not configured');
+    expect(bridgeCalls).toHaveLength(0);
+    expect(sentMail).toHaveLength(0);
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+  });
+
+  it('fails the ask and stores nothing when the bridge answers an HTTP error', () => {
+    bridgeHttpStatus = 500;
+    const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('Gmail bridge request failed');
+    expect(sentMail).toHaveLength(0);
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+  });
+
+  it('fails the ask and stores nothing when the bridge returns a malformed result', () => {
+    bridgeHandler = () => ({ ok: true, mode: 'fixture', sent: true });
+    const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('Gmail bridge request failed');
+    expect(sentMail).toHaveLength(0);
     expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
   });
 
