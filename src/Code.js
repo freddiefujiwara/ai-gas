@@ -439,6 +439,45 @@ function runGmailBridgePreview() {
   return outcome;
 }
 
+// ------------------------------------------------------- gmail bridge (live)
+
+// When GMAIL_GAS_BRIDGE_MODE is 'live', ai-gas no longer touches
+// Gmail itself: gmail-gas owns the mailbox work behind its internal
+// API (send, reply, collect). Any other mode keeps the direct
+// GmailApp paths, so switching is a script-property change.
+
+function gmailBridgeLive() {
+  return getProp('GMAIL_GAS_BRIDGE_MODE') === 'live';
+}
+
+function gmailBridgeCall(action, fields) {
+  const endpoint = getProp('GMAIL_GAS_URL');
+  const token = getProp('GMAIL_GAS_API_TOKEN');
+  if (typeof endpoint !== 'string' || !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint) ||
+      typeof token !== 'string' || token.length < 32 || token.length > 512) {
+    throw new Error('Gmail bridge is not configured');
+  }
+  let result;
+  try {
+    const response = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'text/plain;charset=UTF-8',
+      payload: JSON.stringify({ action, ...fields, token }),
+      muteHttpExceptions: true,
+    });
+    if (response.getResponseCode() !== 200) throw new Error();
+    const text = response.getContentText();
+    if (!text || text.length > 45000000) throw new Error();
+    result = JSON.parse(text);
+  } catch {
+    // Do not show the URL, token, or remote response in the logs.
+    throw new Error('Gmail bridge request failed');
+  }
+  if (result && result.ok === true && result.mode === 'live') return result;
+  if (result && result.ok === false && typeof result.error === 'string') return result;
+  throw new Error('Gmail bridge request failed');
+}
+
 function subjectFor(id, prompt) {
   const firstLine = String(prompt).split('\n')[0].slice(0, 50);
   return `[ai-gas:${id}] ${firstLine}`;
@@ -560,6 +599,36 @@ function saveImageAttachments(msg) {
   return saved;
 }
 
+// Saves image attachments that arrived over the Gmail bridge as
+// {name, contentType, dataBase64}. Mirrors saveImageAttachments —
+// same folder, same caps, same link sharing, same per-file failure
+// tolerance — only the source of the bytes differs.
+function saveTransferredAttachments(list) {
+  const saved = [];
+  let folder = null;
+  (list || []).forEach((item) => {
+    if (saved.length >= MAX_ATTACHMENTS_PER_MESSAGE) return;
+    try {
+      if (!item || typeof item.dataBase64 !== 'string') return;
+      const type = String(item.contentType || '');
+      if (type.indexOf('image/') !== 0) return;
+      const bytes = Utilities.base64Decode(item.dataBase64);
+      if (bytes.length > MAX_ATTACHMENT_BYTES) return;
+      if (!folder) folder = getAttachmentsFolder();
+      const file = folder.createFile(Utilities.newBlob(bytes, type, String(item.name || 'image')));
+      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      saved.push({
+        name: String(item.name || '') || file.getName() || '',
+        url: 'https://lh3.googleusercontent.com/d/' + file.getId(),
+        fileId: file.getId(),
+      });
+    } catch (err) {
+      // skip this attachment, keep the rest and the reply itself
+    }
+  });
+  return saved;
+}
+
 // Trashes the Drive files behind a list of parsed attachments.
 // Missing files (already trashed or deleted by hand) are fine.
 function trashAttachmentFiles(attachments) {
@@ -608,7 +677,14 @@ function doAsk(prompt, engine) {
 
   const now = new Date();
   const id = Utilities.getUuid();
-  GmailApp.sendEmail(getMuseEmail(), subjectFor(id, text), text);
+  if (gmailBridgeLive()) {
+    const sent = gmailBridgeCall('bridge_send', {
+      id, round: 1, to: getMuseEmail(), subject: subjectFor(id, text), message: text,
+    });
+    if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the request');
+  } else {
+    GmailApp.sendEmail(getMuseEmail(), subjectFor(id, text), text);
+  }
   sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'muse']);
   appendMessage(id, 1, 'out', text, now, '');
   syncPollingTrigger(true);
@@ -660,11 +736,30 @@ function doAnswer(id, text) {
   if (!request) throw new Error('request not found');
   if (engineOf(request) === 'groq') return doGroqAnswer(sheet, request, body);
   if (body.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
+  const round = Number(request.round || 1) + 1;
+  if (gmailBridgeLive()) {
+    // The bridge replies to Muse's newest message when one exists
+    // and falls back to a new addressed mail otherwise, then marks
+    // the threads read and archived — the same net effect as
+    // sendAnswer + archiveThreads below.
+    const firstOut = readMessages(id).find((m) => m.direction === 'out');
+    const baseSubject = firstOut ? subjectFor(id, firstOut.text) : subjectTagOf(id);
+    const sent = gmailBridgeCall('bridge_reply', {
+      id, round, museEmail: getMuseEmail(), subject: 'Re: ' + baseSubject, message: body,
+    });
+    if (!sent.ok || sent.sent !== true) {
+      throw new Error(sent.error === 'thread_not_found' ? 'mail thread not found' : 'Gmail bridge could not send the answer');
+    }
+    const now = new Date();
+    updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
+    appendMessage(id, round, 'out', body, now, '');
+    syncPollingTrigger(true);
+    return { ok: true, id, status: 'pending', round };
+  }
   const threads = findThreads(id);
   if (threads.length === 0) throw new Error('mail thread not found');
   sendAnswer(id, threads, body);
   const now = new Date();
-  const round = Number(request.round || 1) + 1;
   updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
   appendMessage(id, round, 'out', body, now, '');
   archiveThreads(id);
@@ -871,20 +966,36 @@ export function collectReplies() {
       if (request.status !== 'pending') return;
       const seen = collectedMsgIds(request.id);
       let gotReply = false;
-      // Scan every thread carrying the tag: a reply can land in a
-      // sibling thread when an answer was sent as a fresh mail.
-      findThreads(request.id).forEach((thread) => {
-        thread.getMessages().forEach((msg) => {
-          const from = msg.getFrom() || '';
-          if (!from.includes(getMuseEmail())) return;
-          const msgId = msg.getId();
-          if (seen.has(msgId)) return;
-          seen.add(msgId);
-          const attachments = saveImageAttachments(msg);
-          appendMessage(request.id, Number(request.round || 1), 'in', msg.getPlainBody(), msg.getDate(), msgId, attachments);
+      if (gmailBridgeLive()) {
+        const result = gmailBridgeCall('bridge_replies', {
+          id: request.id, round: Number(request.round || 1), museEmail: getMuseEmail(), seen: [...seen],
+        });
+        if (!result.ok || !Array.isArray(result.replies)) {
+          throw new Error('Gmail bridge could not collect replies');
+        }
+        result.replies.forEach((reply) => {
+          if (!reply || typeof reply.id !== 'string' || seen.has(reply.id)) return;
+          seen.add(reply.id);
+          const attachments = saveTransferredAttachments(reply.attachments);
+          appendMessage(request.id, Number(request.round || 1), 'in', String(reply.message || ''), new Date(reply.receivedAt), reply.id, attachments);
           gotReply = true;
         });
-      });
+      } else {
+        // Scan every thread carrying the tag: a reply can land in a
+        // sibling thread when an answer was sent as a fresh mail.
+        findThreads(request.id).forEach((thread) => {
+          thread.getMessages().forEach((msg) => {
+            const from = msg.getFrom() || '';
+            if (!from.includes(getMuseEmail())) return;
+            const msgId = msg.getId();
+            if (seen.has(msgId)) return;
+            seen.add(msgId);
+            const attachments = saveImageAttachments(msg);
+            appendMessage(request.id, Number(request.round || 1), 'in', msg.getPlainBody(), msg.getDate(), msgId, attachments);
+            gotReply = true;
+          });
+        });
+      }
       if (gotReply) {
         updateRequest(sheet, request, { status: 'replied', last_activity_at: now.toISOString() });
       } else {
@@ -1158,4 +1269,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { runGmailBridgePreview, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, findThreads, latestClaudeMessage, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL };
+export { runGmailBridgePreview, gmailBridgeLive, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, findThreads, latestClaudeMessage, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveImageAttachments, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL };
