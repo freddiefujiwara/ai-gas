@@ -257,6 +257,43 @@ function isRssAuthorized(token) {
   return Boolean(expected) && Boolean(token) && token === expected;
 }
 
+// The explore report has its own token, for the same reason as the
+// RSS feed: the caller is external (a GitHub Actions workflow), so
+// neither the API token nor the RSS token may double as it.
+function isReportAuthorized(token) {
+  const expected = getProp('REPORT_TOKEN');
+  return Boolean(expected) && Boolean(token) && token === expected;
+}
+
+const MAX_REPORT_SUBJECT_LENGTH = 200;
+const MAX_REPORT_BODY_LENGTH = 20000;
+
+// Sends a plain-text report (the daily explore findings) to the
+// owner. The recipient is REPORT_TO when set, otherwise the first
+// ALLOWED_EMAIL entry.
+function doReport(subject, body) {
+  if (typeof subject !== 'string' || !subject) throw new Error('subject is required');
+  if (typeof body !== 'string' || !body) throw new Error('body is required');
+  const to = reportRecipient();
+  if (!to) throw new Error('report recipient is not configured');
+  GmailApp.sendEmail(
+    to,
+    subject.slice(0, MAX_REPORT_SUBJECT_LENGTH),
+    body.slice(0, MAX_REPORT_BODY_LENGTH),
+  );
+  return { ok: true };
+}
+
+function reportRecipient() {
+  const configured = getProp('REPORT_TO');
+  if (configured) return configured;
+  const allowed = (getProp('ALLOWED_EMAIL') || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return allowed[0] || '';
+}
+
 // ---------------------------------------------------------------- sheets
 
 function getSpreadsheet() {
@@ -1209,6 +1246,10 @@ export function doPost(e) {
         if (!identity) return fail(new Error('unauthorized'));
         return jsonOut({ ok: true, ...issueSession() });
       }
+      if (body.action === 'report') {
+        if (!isReportAuthorized(body.token)) return fail(new Error('unauthorized'));
+        return jsonOut(doReport(body.subject, body.body));
+      }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
       if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine));
       if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text));
@@ -1264,4 +1305,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { runGmailBridgePreview, gmailBridgeLive, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, findThreads, latestClaudeMessage, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveImageAttachments, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL };
+export { runGmailBridgePreview, gmailBridgeLive, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, findThreads, latestClaudeMessage, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveImageAttachments, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, doReport, isReportAuthorized, reportRecipient };
