@@ -135,7 +135,6 @@ const RETENTION_DAYS = 30;
 const MAX_PROMPT_LENGTH = 4000;
 const DAILY_ASK_LIMIT = 50;
 const LIST_LIMIT = 20;
-const THREAD_SEARCH_LIMIT = 20;
 const RSS_LIMIT = 20;
 const RSS_DESCRIPTION_LENGTH = 600;
 const FRONT_URL = 'https://freddiefujiwara.com/ai/';
@@ -265,22 +264,28 @@ function isReportAuthorized(token) {
   return Boolean(expected) && Boolean(token) && token === expected;
 }
 
-const MAX_REPORT_SUBJECT_LENGTH = 200;
-const MAX_REPORT_BODY_LENGTH = 20000;
+// The caps mirror the draft limits of the gmail-gas bridge: the
+// report crosses as a bridge_send draft.
+const MAX_REPORT_SUBJECT_LENGTH = 160;
+const MAX_REPORT_BODY_LENGTH = 4000;
 
 // Sends a plain-text report (the daily explore findings) to the
-// owner. The recipient is REPORT_TO when set, otherwise the first
+// owner, through the Gmail bridge like every other mail ai-gas
+// sends. The recipient is REPORT_TO when set, otherwise the first
 // ALLOWED_EMAIL entry.
 function doReport(subject, body) {
   if (typeof subject !== 'string' || !subject) throw new Error('subject is required');
   if (typeof body !== 'string' || !body) throw new Error('body is required');
   const to = reportRecipient();
   if (!to) throw new Error('report recipient is not configured');
-  GmailApp.sendEmail(
+  const sent = gmailBridgeCall('bridge_send', {
+    id: 'explore-report',
+    round: 1,
     to,
-    subject.slice(0, MAX_REPORT_SUBJECT_LENGTH),
-    body.slice(0, MAX_REPORT_BODY_LENGTH),
-  );
+    subject: subject.slice(0, MAX_REPORT_SUBJECT_LENGTH),
+    message: body.slice(0, MAX_REPORT_BODY_LENGTH),
+  });
+  if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the report');
   return { ok: true };
 }
 
@@ -430,62 +435,11 @@ function fail(error) {
 
 // ---------------------------------------------------------------- mail
 
-// Operator-only probe. Kept out of normal doAsk, doAnswer, and polling.
-function runGmailBridgePreview() {
-  if (getProp('GMAIL_GAS_BRIDGE_MODE') !== 'fixture') throw new Error('Gmail bridge preview is disabled');
-  const endpoint = getProp('GMAIL_GAS_URL');
-  const token = getProp('GMAIL_GAS_API_TOKEN');
-  if (typeof endpoint !== 'string' || !/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(endpoint) ||
-      typeof token !== 'string' || token.length < 32 || token.length > 512) {
-    throw new Error('Gmail bridge preview configuration is incomplete');
-  }
-  const id = 'bridge-smoke';
-  const round = 1;
-  const fetchFixture = (action, fields = {}) => {
-    try {
-      const response = UrlFetchApp.fetch(endpoint, {
-        method: 'post',
-        contentType: 'text/plain;charset=UTF-8',
-        payload: JSON.stringify({ action, id, round, ...fields, token }),
-        muteHttpExceptions: true,
-      });
-      if (response.getResponseCode() !== 200) throw new Error();
-      const text = response.getContentText();
-      if (!text || text.length > 10000) throw new Error();
-      const result = JSON.parse(text);
-      if (result.ok !== true || result.mode !== 'fixture') throw new Error();
-      return result;
-    } catch {
-      // Do not show the URL, token, or remote response in the Apps Script logs.
-      throw new Error('Gmail bridge fixture request failed');
-    }
-  };
-  const send = fetchFixture('bridge_preview_send', { message: 'Fictional Gmail bridge check' });
-  if (send.sent !== false || send.ref !== 'fixture-send:bridge-smoke:1') {
-    throw new Error('Gmail bridge did not confirm a simulated send');
-  }
-  const result = fetchFixture('bridge_preview_replies');
-  if (!Array.isArray(result.replies) || result.replies.length !== 1 ||
-      result.replies[0]?.id !== 'fixture-reply:bridge-smoke:1' ||
-      !String(result.replies[0].subject).startsWith(subjectTagOf(id))) {
-    throw new Error('Gmail bridge returned an unexpected fixture reply');
-  }
-  const outcome = { ok: true, mode: 'fixture', sent: false, replies: 1 };
-  // An editor run surfaces only this fixed status. No request credentials or content.
-  console.log('GMAIL_BRIDGE_FIXTURE_OK');
-  return outcome;
-}
+// ------------------------------------------------------- gmail bridge
 
-// ------------------------------------------------------- gmail bridge (live)
-
-// When GMAIL_GAS_BRIDGE_MODE is 'live', ai-gas no longer touches
-// Gmail itself: gmail-gas owns the mailbox work behind its internal
-// API (send, reply, collect). Any other mode keeps the direct
-// GmailApp paths, so switching is a script-property change.
-
-function gmailBridgeLive() {
-  return getProp('GMAIL_GAS_BRIDGE_MODE') === 'live';
-}
+// ai-gas never touches Gmail itself: gmail-gas owns all mailbox
+// work behind its internal API (send, reply, collect), reached
+// through gmailBridgeCall with GMAIL_GAS_URL / GMAIL_GAS_API_TOKEN.
 
 function gmailBridgeCall(action, fields) {
   const endpoint = getProp('GMAIL_GAS_URL');
@@ -524,61 +478,6 @@ function subjectTagOf(id) {
   return `[ai-gas:${id}]`;
 }
 
-function findThreads(id) {
-  return GmailApp.search(subjectTagOf(id), 0, THREAD_SEARCH_LIMIT);
-}
-
-// The newest message from Claude across every thread carrying the
-// tag, or null when Muse has not replied yet. Replying to THIS
-// message is what pins the recipient to Muse: a bare thread reply
-// would go to the thread's latest sender instead.
-function latestClaudeMessage(threads) {
-  let latest = null;
-  let latestTime = -Infinity;
-  (threads || []).forEach((thread) => {
-    thread.getMessages().forEach((msg) => {
-      const from = msg.getFrom() || '';
-      if (!from.includes(getMuseEmail())) return;
-      const time = msg.getDate() ? msg.getDate().getTime() : 0;
-      if (time >= latestTime) {
-        latest = msg;
-        latestTime = time;
-      }
-    });
-  });
-  return latest;
-}
-
-// Sends a follow-up with the recipient pinned to Muse. When Muse
-// has already replied, reply to that message (Gmail addresses the
-// reply to its sender, i.e. Muse, and keeps the thread). Otherwise
-// send a new mail explicitly addressed to Muse with the original
-// subject, so a follow-up sent before any reply still reaches Muse
-// instead of the owner. Gmail may file that send in a sibling thread;
-// collection scans every thread carrying the tag, so replies are
-// still picked up.
-function sendAnswer(id, threads, body) {
-  const museMessage = latestClaudeMessage(threads);
-  if (museMessage) {
-    museMessage.reply(body);
-    return;
-  }
-  const firstOut = readMessages(id).find((m) => m.direction === 'out');
-  const baseSubject = firstOut ? subjectFor(id, firstOut.text) : subjectTagOf(id);
-  GmailApp.sendEmail(getMuseEmail(), 'Re: ' + baseSubject, body);
-}
-
-// Keeps the exchange out of the inbox: after an answer is sent, every
-// thread carrying the tag is marked read and archived. The threads
-// are re-searched so a sibling thread started by the send itself is
-// included.
-function archiveThreads(id) {
-  findThreads(id).forEach((thread) => {
-    thread.markRead();
-    thread.moveToArchive();
-  });
-}
-
 // ---------------------------------------------------------- attachments
 
 // Attachments live in API/ai: the API folder is shared with the
@@ -592,49 +491,13 @@ function getAttachmentsFolder() {
   return api.createFolder(ATTACHMENTS_FOLDER_NAME);
 }
 
-// Imports the image attachments of one collected reply message into
-// the API/ai Drive folder and returns [{name, url, fileId}].
-// Only image/* attachments are taken, at most
-// MAX_ATTACHMENTS_PER_MESSAGE per message and at most
-// MAX_ATTACHMENT_BYTES each; anything else is ignored. Each file is
-// shared with anyone who has the link so the front end can render
-// the lh3 URL without a Drive session. Failures are swallowed per
-// attachment (and for the message as a whole): a broken attachment
-// must never stop the reply body from being collected.
-function saveImageAttachments(msg) {
-  const saved = [];
-  let candidates = [];
-  try {
-    candidates = msg.getAttachments() || [];
-  } catch (err) {
-    return saved;
-  }
-  let folder = null;
-  candidates.forEach((att) => {
-    if (saved.length >= MAX_ATTACHMENTS_PER_MESSAGE) return;
-    try {
-      const type = att.getContentType() || '';
-      if (type.indexOf('image/') !== 0) return;
-      if (att.getSize() > MAX_ATTACHMENT_BYTES) return;
-      if (!folder) folder = getAttachmentsFolder();
-      const file = folder.createFile(att);
-      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
-      saved.push({
-        name: att.getName() || file.getName() || '',
-        url: 'https://lh3.googleusercontent.com/d/' + file.getId(),
-        fileId: file.getId(),
-      });
-    } catch (err) {
-      // skip this attachment, keep the rest and the reply itself
-    }
-  });
-  return saved;
-}
-
 // Saves image attachments that arrived over the Gmail bridge as
-// {name, contentType, dataBase64}. Mirrors saveImageAttachments —
-// same folder, same caps, same link sharing, same per-file failure
-// tolerance — only the source of the bytes differs.
+// {name, contentType, dataBase64} into the API/ai Drive folder:
+// image types only, at most MAX_ATTACHMENTS_PER_MESSAGE per message
+// and MAX_ATTACHMENT_BYTES each, each file shared with anyone who
+// has the link so the front end can render the lh3 URL without a
+// Drive session. Failures are swallowed per attachment: a broken
+// attachment must never stop the reply body from being collected.
 function saveTransferredAttachments(list) {
   const saved = [];
   let folder = null;
@@ -709,14 +572,10 @@ function doAsk(prompt, engine) {
 
   const now = new Date();
   const id = Utilities.getUuid();
-  if (gmailBridgeLive()) {
-    const sent = gmailBridgeCall('bridge_send', {
-      id, round: 1, to: getMuseEmail(), subject: subjectFor(id, text), message: text,
-    });
-    if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the request');
-  } else {
-    GmailApp.sendEmail(getMuseEmail(), subjectFor(id, text), text);
-  }
+  const sent = gmailBridgeCall('bridge_send', {
+    id, round: 1, to: getMuseEmail(), subject: subjectFor(id, text), message: text,
+  });
+  if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the request');
   sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'muse']);
   appendMessage(id, 1, 'out', text, now, '');
   syncPollingTrigger(true);
@@ -769,32 +628,20 @@ function doAnswer(id, text) {
   if (engineOf(request) === 'groq') return doGroqAnswer(sheet, request, body);
   if (body.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const round = Number(request.round || 1) + 1;
-  if (gmailBridgeLive()) {
-    // The bridge replies to Muse's newest message when one exists
-    // and falls back to a new addressed mail otherwise, then marks
-    // the threads read and archived — the same net effect as
-    // sendAnswer + archiveThreads below.
-    const firstOut = readMessages(id).find((m) => m.direction === 'out');
-    const baseSubject = firstOut ? subjectFor(id, firstOut.text) : subjectTagOf(id);
-    const sent = gmailBridgeCall('bridge_reply', {
-      id, round, museEmail: getMuseEmail(), subject: 'Re: ' + baseSubject, message: body,
-    });
-    if (!sent.ok || sent.sent !== true) {
-      throw new Error(sent.error === 'thread_not_found' ? 'mail thread not found' : 'Gmail bridge could not send the answer');
-    }
-    const now = new Date();
-    updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
-    appendMessage(id, round, 'out', body, now, '');
-    syncPollingTrigger(true);
-    return { ok: true, id, status: 'pending', round };
+  // The bridge replies to Muse's newest message when one exists
+  // and falls back to a new addressed mail otherwise, then marks
+  // the threads read and archived.
+  const firstOut = readMessages(id).find((m) => m.direction === 'out');
+  const baseSubject = firstOut ? subjectFor(id, firstOut.text) : subjectTagOf(id);
+  const sent = gmailBridgeCall('bridge_reply', {
+    id, round, museEmail: getMuseEmail(), subject: 'Re: ' + baseSubject, message: body,
+  });
+  if (!sent.ok || sent.sent !== true) {
+    throw new Error(sent.error === 'thread_not_found' ? 'mail thread not found' : 'Gmail bridge could not send the answer');
   }
-  const threads = findThreads(id);
-  if (threads.length === 0) throw new Error('mail thread not found');
-  sendAnswer(id, threads, body);
   const now = new Date();
   updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
   appendMessage(id, round, 'out', body, now, '');
-  archiveThreads(id);
   syncPollingTrigger(true);
   return { ok: true, id, status: 'pending', round };
 }
@@ -998,36 +845,19 @@ export function collectReplies() {
       if (request.status !== 'pending') return;
       const seen = collectedMsgIds(request.id);
       let gotReply = false;
-      if (gmailBridgeLive()) {
-        const result = gmailBridgeCall('bridge_replies', {
-          id: request.id, round: Number(request.round || 1), museEmail: getMuseEmail(), seen: [...seen],
-        });
-        if (!result.ok || !Array.isArray(result.replies)) {
-          throw new Error('Gmail bridge could not collect replies');
-        }
-        result.replies.forEach((reply) => {
-          if (!reply || typeof reply.id !== 'string' || seen.has(reply.id)) return;
-          seen.add(reply.id);
-          const attachments = saveTransferredAttachments(reply.attachments);
-          appendMessage(request.id, Number(request.round || 1), 'in', String(reply.message || ''), new Date(reply.receivedAt), reply.id, attachments);
-          gotReply = true;
-        });
-      } else {
-        // Scan every thread carrying the tag: a reply can land in a
-        // sibling thread when an answer was sent as a fresh mail.
-        findThreads(request.id).forEach((thread) => {
-          thread.getMessages().forEach((msg) => {
-            const from = msg.getFrom() || '';
-            if (!from.includes(getMuseEmail())) return;
-            const msgId = msg.getId();
-            if (seen.has(msgId)) return;
-            seen.add(msgId);
-            const attachments = saveImageAttachments(msg);
-            appendMessage(request.id, Number(request.round || 1), 'in', msg.getPlainBody(), msg.getDate(), msgId, attachments);
-            gotReply = true;
-          });
-        });
+      const result = gmailBridgeCall('bridge_replies', {
+        id: request.id, round: Number(request.round || 1), museEmail: getMuseEmail(), seen: [...seen],
+      });
+      if (!result.ok || !Array.isArray(result.replies)) {
+        throw new Error('Gmail bridge could not collect replies');
       }
+      result.replies.forEach((reply) => {
+        if (!reply || typeof reply.id !== 'string' || seen.has(reply.id)) return;
+        seen.add(reply.id);
+        const attachments = saveTransferredAttachments(reply.attachments);
+        appendMessage(request.id, Number(request.round || 1), 'in', String(reply.message || ''), new Date(reply.receivedAt), reply.id, attachments);
+        gotReply = true;
+      });
       if (gotReply) {
         updateRequest(sheet, request, { status: 'replied', last_activity_at: now.toISOString() });
       } else {
@@ -1305,4 +1135,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { runGmailBridgePreview, gmailBridgeLive, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, findThreads, latestClaudeMessage, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveImageAttachments, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, doReport, isReportAuthorized, reportRecipient };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, doReport, isReportAuthorized, reportRecipient };

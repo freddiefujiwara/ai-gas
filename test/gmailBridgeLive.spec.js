@@ -1,9 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as Code from '../src/Code.js';
 
-// Tests for the live Gmail bridge routing: with
-// GMAIL_GAS_BRIDGE_MODE=live, asks, answers and reply collection go
-// through gmail-gas instead of GmailApp, with the same stored
+// Tests for the Gmail bridge routing: asks, answers and reply
+// collection all go through gmail-gas, with the same stored
 // results. All fixtures are dummy data.
 
 const TOKEN = 'dummy-api-token';
@@ -12,7 +11,6 @@ const BRIDGE_TOKEN = 'dummy-bridge-token-0123456789abcdef';
 
 let props;
 let sheets;
-let sentMail;
 let uuidCounter;
 let bridgeHandler;
 let bridgeHttpStatus;
@@ -41,12 +39,10 @@ beforeEach(() => {
     API_TOKEN: TOKEN,
     MUSE_EMAIL: 'claude@example.com',
     SPREADSHEET_ID: 'dummy-sheet-id',
-    GMAIL_GAS_BRIDGE_MODE: 'live',
     GMAIL_GAS_URL: BRIDGE_URL,
     GMAIL_GAS_API_TOKEN: BRIDGE_TOKEN,
   };
   sheets = {};
-  sentMail = [];
   uuidCounter = 0;
   bridgeCalls = [];
   bridgeHttpStatus = 200;
@@ -92,10 +88,6 @@ beforeEach(() => {
       getSheetByName: (name) => sheets[name] ?? null,
       insertSheet: (name) => { sheets[name] = makeSheet(name); return sheets[name]; },
     })),
-  };
-  global.GmailApp = {
-    sendEmail: vi.fn((to, subject, body) => { sentMail.push({ to, subject, body }); }),
-    search: vi.fn(() => []),
   };
   global.ScriptApp = {
     getProjectTriggers: vi.fn(() => []),
@@ -157,11 +149,10 @@ function get(params) {
   return JSON.parse(out.text);
 }
 
-describe('live gmail bridge routing', () => {
+describe('gmail bridge routing', () => {
   it('sends an ask through the bridge and stores it as pending', () => {
     const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
     expect(res).toEqual({ ok: true, id: 'uuid-1', status: 'pending' });
-    expect(sentMail).toHaveLength(0);
     expect(bridgeCalls).toHaveLength(1);
     expect(bridgeCalls[0]).toMatchObject({
       action: 'bridge_send', id: 'uuid-1', round: 1,
@@ -185,7 +176,6 @@ describe('live gmail bridge routing', () => {
     expect(res.ok).toBe(false);
     expect(res.error).toContain('not configured');
     expect(bridgeCalls).toHaveLength(0);
-    expect(sentMail).toHaveLength(0);
     expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
   });
 
@@ -194,7 +184,6 @@ describe('live gmail bridge routing', () => {
     const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
     expect(res.ok).toBe(false);
     expect(res.error).toContain('Gmail bridge request failed');
-    expect(sentMail).toHaveLength(0);
     expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
   });
 
@@ -203,7 +192,6 @@ describe('live gmail bridge routing', () => {
     const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
     expect(res.ok).toBe(false);
     expect(res.error).toContain('Gmail bridge request failed');
-    expect(sentMail).toHaveLength(0);
     expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
   });
 
@@ -215,7 +203,6 @@ describe('live gmail bridge routing', () => {
       action: 'bridge_reply', id: first.id, round: 2, museEmail: 'claude@example.com',
       subject: 'Re: [ai-gas:uuid-1] first question', message: 'follow up',
     });
-    expect(sentMail).toHaveLength(0);
   });
 
   it('maps a missing bridge thread to the existing error', () => {
@@ -263,13 +250,5 @@ describe('live gmail bridge routing', () => {
     Code.collectReplies();
     const again = get({ token: TOKEN, action: 'result', id: first.id });
     expect(again.messages.filter((m) => m.direction === 'in')).toHaveLength(1);
-  });
-
-  it('keeps the direct GmailApp path when live mode is off', () => {
-    delete props.GMAIL_GAS_BRIDGE_MODE;
-    const res = post({ token: TOKEN, action: 'ask', prompt: 'direct mail' });
-    expect(res.ok).toBe(true);
-    expect(sentMail).toEqual([{ to: 'claude@example.com', subject: '[ai-gas:uuid-1] direct mail', body: 'direct mail' }]);
-    expect(bridgeCalls).toHaveLength(0);
   });
 });
