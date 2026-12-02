@@ -169,6 +169,38 @@ describe('groq conversations through the ask/answer API', () => {
     ]);
   });
 
+  it('uses an allowlisted model named in a groq ask', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'hello', model: 'openai/gpt-oss-20b' });
+    expect(res.ok).toBe(true);
+    const payload = JSON.parse(global.UrlFetchApp.fetch.mock.calls.at(-1)[1].payload);
+    expect(payload.model).toBe('openai/gpt-oss-20b');
+  });
+
+  it('falls back to the default model when the named model is not allowlisted', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'hello', model: 'acme/not-a-model' });
+    expect(res.ok).toBe(true);
+    const payload = JSON.parse(global.UrlFetchApp.fetch.mock.calls.at(-1)[1].payload);
+    expect(payload.model).toBe('openai/gpt-oss-120b');
+  });
+
+  it('prefers an allowlisted model over the GROQ_MODEL property, and uses the property when unnamed', () => {
+    props.GROQ_MODEL = 'property-model';
+    post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'named', model: 'qwen/qwen3.8-27b' });
+    let payload = JSON.parse(global.UrlFetchApp.fetch.mock.calls.at(-1)[1].payload);
+    expect(payload.model).toBe('qwen/qwen3.8-27b');
+    post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'unnamed' });
+    payload = JSON.parse(global.UrlFetchApp.fetch.mock.calls.at(-1)[1].payload);
+    expect(payload.model).toBe('property-model');
+  });
+
+  it('uses the model named in a groq follow-up answer', () => {
+    const first = post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'first' });
+    const res = post({ token: TOKEN, action: 'answer', id: first.id, text: 'follow up', model: 'openai/gpt-oss-20b' });
+    expect(res.ok).toBe(true);
+    const payload = JSON.parse(global.UrlFetchApp.fetch.mock.calls.at(-1)[1].payload);
+    expect(payload.model).toBe('openai/gpt-oss-20b');
+  });
+
   it('stores nothing when the groq call fails', () => {
     global.UrlFetchApp.fetch.mockImplementation(() => ({
       getContentText: () => JSON.stringify({ error: { message: 'groq is down' } }),
