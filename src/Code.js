@@ -34,7 +34,9 @@
  *     -> {"ok":true,"id":"<uuid>","status":"pending"}
  *   POST {token, action:"ask", prompt, engine:"groq"}
  *     -> {"ok":true,"id":"<uuid>","status":"replied","engine":"groq"}
- *     Answered by Groq on the spot; no mail is sent.
+ *     Answered by Groq on the spot; no mail is sent. An optional
+ *     "model" field picks the Groq model (allowlist only; anything
+ *     else falls back to the GROQ_MODEL property / the default).
  *   POST {token, action:"answer", id, text}
  *     -> {"ok":true,"id":"<uuid>","status":"pending","round":2}
  *   POST {token, action:"rename", id, title}
@@ -151,6 +153,17 @@ const GROQ_MAX_PROMPT_LENGTH = 20000;
 const GROQ_CACHE_TTL_SECONDS = 21600;
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-120b';
+// Models a caller may name in an ask/answer "model" field (the web
+// front end's model select). Anything not listed here is ignored and
+// the GROQ_MODEL property (or the default above) wins, so a stale or
+// hand-crafted request can never point the key at an arbitrary model.
+// The list mirrors Groq's developer-accessible chat models; the
+// llama-3.x models are enterprise-only and are left out on purpose.
+const GROQ_ALLOWED_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b',
+];
 const MAX_ATTACHMENTS_PER_MESSAGE = 4;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const SESSIONS_HEADERS = ['token_hash', 'issued_at', 'expires_at'];
@@ -556,10 +569,10 @@ function hasPendingRequests() {
 
 // ---------------------------------------------------------------- actions
 
-function doAsk(prompt, engine) {
+function doAsk(prompt, engine, model) {
   const text = String(prompt || '').trim();
   if (!text) throw new Error('prompt is empty');
-  if (engine === 'groq') return doGroqAsk(text);
+  if (engine === 'groq') return doGroqAsk(text, model);
   if (text.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
 
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
@@ -586,9 +599,9 @@ function doAsk(prompt, engine) {
 // BEFORE anything is stored, so a failed call leaves no rows behind.
 // The exchange is then written to the same sheets as a Muse
 // conversation, already in the replied state.
-function doGroqAsk(text) {
+function doGroqAsk(text, model) {
   if (text.length > GROQ_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
-  const result = fetchGroqCompletion([{ role: 'user', content: text }]);
+  const result = fetchGroqCompletion([{ role: 'user', content: text }], model);
   if (result.status !== 'success') throw new Error(result.content);
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   const now = new Date();
@@ -603,14 +616,14 @@ function doGroqAsk(text) {
 // the stored history is resent as the messages array with the new
 // text appended. As with doGroqAsk, the call runs first and nothing
 // is stored when it fails.
-function doGroqAnswer(sheet, request, body) {
+function doGroqAnswer(sheet, request, body, model) {
   if (body.length > GROQ_MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const history = readMessages(request.id).map((m) => ({
     role: m.direction === 'out' ? 'user' : 'assistant',
     content: String(m.text || ''),
   }));
   history.push({ role: 'user', content: body });
-  const result = fetchGroqCompletion(history);
+  const result = fetchGroqCompletion(history, model);
   if (result.status !== 'success') throw new Error(result.content);
   const now = new Date();
   const round = Number(request.round || 1) + 1;
@@ -620,12 +633,12 @@ function doGroqAnswer(sheet, request, body) {
   return { ok: true, id: request.id, status: 'replied', round, engine: 'groq' };
 }
 
-function doAnswer(id, text) {
+function doAnswer(id, text, model) {
   const body = String(text || '').trim();
   if (!body) throw new Error('text is empty');
   const { sheet, request } = findRequest(id);
   if (!request) throw new Error('request not found');
-  if (engineOf(request) === 'groq') return doGroqAnswer(sheet, request, body);
+  if (engineOf(request) === 'groq') return doGroqAnswer(sheet, request, body, model);
   if (body.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const round = Number(request.round || 1) + 1;
   // The bridge replies to Muse's newest message when one exists
@@ -961,14 +974,23 @@ function parseCachedResponse(cachedResponse) {
   return null;
 }
 
+// The model for one Groq call: an explicitly requested model wins
+// only when it is on the allowlist; otherwise the GROQ_MODEL script
+// property (kept so a retired model can be swapped without a code
+// change), then the built-in default.
+function resolveGroqModel(requested) {
+  if (typeof requested === 'string' && GROQ_ALLOWED_MODELS.includes(requested)) {
+    return requested;
+  }
+  return getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL;
+}
+
 // One Groq chat completion for a messages array. Returns
 // {status: "success" | "error", content} and never throws: transport
 // and upstream failures come back as the error content.
-function fetchGroqCompletion(messages) {
+function fetchGroqCompletion(messages, requestedModel) {
   const apiKey = getProp('GROQ_API_KEY');
-  // The model is a script property so a retired model can be swapped
-  // without a code change.
-  const model = getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL;
+  const model = resolveGroqModel(requestedModel);
   const payload = {
     model,
     messages,
@@ -1081,8 +1103,8 @@ export function doPost(e) {
         return jsonOut(doReport(body.subject, body.body));
       }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
-      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine));
-      if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text));
+      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model));
+      if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model));
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
       if (body.action === 'delete') return jsonOut(doDeleteRequest(body.id));
       return fail(new Error('unknown action'));
@@ -1135,4 +1157,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, doReport, isReportAuthorized, reportRecipient };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
