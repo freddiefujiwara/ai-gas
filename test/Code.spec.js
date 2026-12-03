@@ -633,6 +633,34 @@ describe('web sessions (Google sign-in exchange)', () => {
     vi.setSystemTime(new Date(Date.now() + 31 * 24 * 60 * 60 * 1000));
     expect(post({ sessionToken: res.sessionToken, action: 'ask', prompt: 'hi' }).ok).toBe(false);
   });
+
+  it('hands the Groq API key to a live session, and only to one', () => {
+    props.GROQ_API_KEY = 'dummy-groq-key';
+    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const res = post({ sessionToken: session.sessionToken, action: 'groqKey' });
+    expect(res).toEqual({ ok: true, apiKey: 'dummy-groq-key' });
+  });
+
+  it('never hands the Groq API key out without a live session', () => {
+    props.GROQ_API_KEY = 'dummy-groq-key';
+    // no credential at all
+    const bare = post({ action: 'groqKey' });
+    expect(bare.ok).toBe(false);
+    expect(JSON.stringify(bare)).not.toContain('dummy-groq-key');
+    // an unknown session token
+    expect(post({ sessionToken: 'no-such-session', action: 'groqKey' }).ok).toBe(false);
+    // the shared API token alone is not enough for the key
+    const byToken = post({ token: TOKEN, action: 'groqKey' });
+    expect(byToken.ok).toBe(false);
+    expect(JSON.stringify(byToken)).not.toContain('dummy-groq-key');
+  });
+
+  it('fails the groqKey handout while GROQ_API_KEY is unset', () => {
+    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const res = post({ sessionToken: session.sessionToken, action: 'groqKey' });
+    expect(res.ok).toBe(false);
+    expect(res).not.toHaveProperty('apiKey');
+  });
 });
 
 describe('reply RSS feed', () => {

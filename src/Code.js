@@ -602,18 +602,79 @@ function doAsk(prompt, engine, model) {
 // A Groq conversation is answered on the spot: the Groq call runs
 // BEFORE anything is stored, so a failed call leaves no rows behind.
 // The exchange is then written to the same sheets as a Muse
-// conversation, already in the replied state.
+// conversation, already in the replied state. The response carries
+// the answer itself, so the front can show it without a second
+// round trip to the result action (which stays as the fallback).
 function doGroqAsk(text, model) {
   if (text.length > GROQ_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
   const result = fetchGroqCompletion([{ role: 'user', content: text }], model);
   if (result.status !== 'success') throw new Error(result.content);
+  const id = storeGroqExchange(text, result.content);
+  return { ok: true, id, status: 'replied', round: 1, engine: 'groq', answer: result.content };
+}
+
+// Writes one completed Groq exchange (a prompt and its answer) as
+// a new conversation in the replied state and returns its id. The
+// storage format is shared by doGroqAsk (the answer comes from the
+// Groq call made here) and doRegister (the client called Groq
+// itself and reports the exchange), so both look the same in the
+// list and the history.
+function storeGroqExchange(text, answerText) {
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   const now = new Date();
   const id = Utilities.getUuid();
   sheet.appendRow([id, now.toISOString(), 'replied', 1, now.toISOString(), '', 'groq']);
   appendMessage(id, 1, 'out', text, now, '');
-  appendMessage(id, 1, 'in', result.content, new Date(), '');
-  return { ok: true, id, status: 'replied', round: 1, engine: 'groq' };
+  appendMessage(id, 1, 'in', answerText, new Date(), '');
+  return id;
+}
+
+// Appends one completed Groq exchange as the next round of an
+// existing Groq conversation and returns the new round number.
+function appendGroqExchange(sheet, request, text, answerText) {
+  const now = new Date();
+  const round = Number(request.round || 1) + 1;
+  appendMessage(request.id, round, 'out', text, now, '');
+  appendMessage(request.id, round, 'in', answerText, new Date(), '');
+  updateRequest(sheet, request, { status: 'replied', round, last_activity_at: now.toISOString() });
+  return round;
+}
+
+// Hands the owner's Groq API key to a logged-in client, so the
+// front can call Groq directly (and register the result through
+// doRegister) instead of waiting on a server-side round trip. The
+// doPost dispatch gates this on a live web session only: the shared
+// API token must not be enough to pull the key out.
+function doGroqKey() {
+  const apiKey = getProp('GROQ_API_KEY');
+  if (!apiKey) throw new Error('GROQ_API_KEY is not set');
+  return { ok: true, apiKey };
+}
+
+// Registers a Groq exchange the client completed itself. Without
+// an id it becomes a new conversation (the translate panel's
+// shape); with the id of an existing Groq conversation the pair is
+// appended as its next round, so the stored messages keep stacking
+// in order (the client resends the history to Groq itself and
+// passes only the newest exchange here). The model is accepted for
+// symmetry with ask but, as there, is not stored.
+function doRegister(body) {
+  const engine = body.engine || 'groq';
+  if (engine !== 'groq') throw new Error('register only supports groq conversations');
+  const text = String(body.prompt || '').trim();
+  if (!text) throw new Error('prompt is empty');
+  if (text.length > GROQ_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
+  const answerText = String(body.answer || '');
+  if (!answerText.trim()) throw new Error('answer is empty');
+  if (!body.id) {
+    const id = storeGroqExchange(text, answerText);
+    return { ok: true, id, status: 'replied', round: 1, engine: 'groq' };
+  }
+  const { sheet, request } = findRequest(body.id);
+  if (!request) throw new Error('request not found');
+  if (engineOf(request) !== 'groq') throw new Error('not a groq conversation');
+  const round = appendGroqExchange(sheet, request, text, answerText);
+  return { ok: true, id: request.id, status: 'replied', round, engine: 'groq' };
 }
 
 // A follow-up on a Groq conversation: Groq itself is stateless, so
@@ -629,11 +690,7 @@ function doGroqAnswer(sheet, request, body, model) {
   history.push({ role: 'user', content: body });
   const result = fetchGroqCompletion(history, model);
   if (result.status !== 'success') throw new Error(result.content);
-  const now = new Date();
-  const round = Number(request.round || 1) + 1;
-  appendMessage(request.id, round, 'out', body, now, '');
-  appendMessage(request.id, round, 'in', result.content, new Date(), '');
-  updateRequest(sheet, request, { status: 'replied', round, last_activity_at: now.toISOString() });
+  const round = appendGroqExchange(sheet, request, body, result.content);
   return { ok: true, id: request.id, status: 'replied', round, engine: 'groq' };
 }
 
@@ -1115,8 +1172,16 @@ export function doPost(e) {
         if (!isReportAuthorized(body.token)) return fail(new Error('unauthorized'));
         return jsonOut(doReport(body.subject, body.body));
       }
+      if (body.action === 'groqKey') {
+        // Session-only, stricter than the gate below: handing out
+        // the Groq API key requires a logged-in web session, never
+        // the shared API token alone.
+        if (!validateSession(body.sessionToken)) return fail(new Error('unauthorized'));
+        return jsonOut(doGroqKey());
+      }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
       if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model));
+      if (body.action === 'register') return jsonOut(doRegister(body));
       if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model));
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
       if (body.action === 'delete') return jsonOut(doDeleteRequest(body.id));
@@ -1170,4 +1235,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
