@@ -527,4 +527,162 @@ describe('Code.js', () => {
       expect(result).toEqual({ status: 'error', content: 'Unexpected response format' });
     });
   });
+
+  describe('legacy model selection', () => {
+    // GROQ_MODEL property unset, so the built-in default applies
+    // unless an allowlisted model is named.
+    const setupModelMocks = ({ cacheGet = null } = {}) => {
+      const mockCache = { get: vi.fn().mockReturnValue(cacheGet), put: vi.fn() };
+      global.CacheService.getScriptCache.mockReturnValue(mockCache);
+      global.Utilities.base64Encode.mockReturnValue('encodedKey');
+      const mockProperties = {
+        getProperty: vi.fn((name) => {
+          if (name === 'GROQ_TOKEN') return 'test-token';
+          if (name === 'GROQ_API_KEY') return 'api-key';
+          return null;
+        })
+      };
+      global.PropertiesService.getScriptProperties.mockReturnValue(mockProperties);
+      global.UrlFetchApp.fetch.mockReturnValue({
+        getContentText: vi.fn().mockReturnValue(JSON.stringify({
+          choices: [{ message: { content: 'fresh answer' } }]
+        }))
+      });
+      const mockOutput = { setMimeType: vi.fn() };
+      global.ContentService.createTextOutput.mockReturnValue(mockOutput);
+      return { mockCache, mockOutput };
+    };
+    const fetchedModel = () => JSON.parse(global.UrlFetchApp.fetch.mock.calls[0][1].payload).model;
+
+    it('should pass an allowlisted model from a legacy POST body to Groq', () => {
+      const { mockCache } = setupModelMocks();
+
+      const result = Code.doPost({
+        postData: { contents: JSON.stringify({ p: 'hello', token: 'test-token', model: 'qwen/qwen3.8-27b' }) }
+      });
+
+      expect(fetchedModel()).toBe('qwen/qwen3.8-27b');
+      // The cache key is namespaced by the requested model.
+      expect(global.Utilities.computeDigest).toHaveBeenCalledWith(
+        'SHA_256', 'qwen/qwen3.8-27b\nhello', 'UTF_8'
+      );
+      expect(mockCache.put).toHaveBeenCalledWith(
+        'groq_encodedKey',
+        JSON.stringify({ status: 'success', content: 'fresh answer' }),
+        21600
+      );
+      expect(global.ContentService.createTextOutput).toHaveBeenCalledWith(
+        JSON.stringify({ prompt: 'hello', answer: 'fresh answer', cached: false })
+      );
+      expect(result).toBeDefined();
+    });
+
+    it('should serve a legacy POST with a model from its own cache entry', () => {
+      setupModelMocks({
+        cacheGet: JSON.stringify({ status: 'success', content: 'qwen cached answer' })
+      });
+
+      Code.doPost({
+        postData: { contents: JSON.stringify({ p: 'hello', token: 'test-token', model: 'qwen/qwen3.8-27b' }) }
+      });
+
+      expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+      expect(global.ContentService.createTextOutput).toHaveBeenCalledWith(
+        JSON.stringify({ prompt: 'hello', answer: 'qwen cached answer', cached: true })
+      );
+    });
+
+    it('should not serve an answer cached without a model to a request naming one', () => {
+      const mockCache = {
+        get: vi.fn((key) => (key === 'groq_k5-111'
+          ? JSON.stringify({ status: 'success', content: 'default model answer' })
+          : null)),
+        put: vi.fn()
+      };
+      global.CacheService.getScriptCache.mockReturnValue(mockCache);
+      global.Utilities.computeDigest.mockImplementation(
+        (algo, value) => [value.length, value.charCodeAt(value.length - 1)]
+      );
+      global.Utilities.base64Encode.mockImplementation((bytes) => 'k' + bytes.join('-'));
+      const mockProperties = {
+        getProperty: vi.fn((name) => {
+          if (name === 'GROQ_TOKEN') return 'test-token';
+          if (name === 'GROQ_API_KEY') return 'api-key';
+          return null;
+        })
+      };
+      global.PropertiesService.getScriptProperties.mockReturnValue(mockProperties);
+      global.UrlFetchApp.fetch.mockReturnValue({
+        getContentText: vi.fn().mockReturnValue(JSON.stringify({
+          choices: [{ message: { content: 'qwen answer' } }]
+        }))
+      });
+      const mockOutput = { setMimeType: vi.fn() };
+      global.ContentService.createTextOutput.mockReturnValue(mockOutput);
+
+      // Without a model the cached answer is served, as before.
+      Code.doPost({ postData: { contents: JSON.stringify({ p: 'hello', token: 'test-token' }) } });
+      expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+      expect(global.ContentService.createTextOutput).toHaveBeenCalledWith(
+        JSON.stringify({ prompt: 'hello', answer: 'default model answer', cached: true })
+      );
+
+      // Naming qwen must miss that entry and call Groq with qwen.
+      Code.doPost({
+        postData: { contents: JSON.stringify({ p: 'hello', token: 'test-token', model: 'qwen/qwen3.8-27b' }) }
+      });
+      expect(mockCache.get).toHaveBeenCalledWith('groq_k22-111');
+      expect(fetchedModel()).toBe('qwen/qwen3.8-27b');
+      expect(global.ContentService.createTextOutput).toHaveBeenCalledWith(
+        JSON.stringify({ prompt: 'hello', answer: 'qwen answer', cached: false })
+      );
+    });
+
+    it('should keep the legacy cache key and default model when no model is named', () => {
+      setupModelMocks();
+
+      Code.doPost({ postData: { contents: JSON.stringify({ p: 'hello', token: 'test-token' }) } });
+
+      expect(global.Utilities.computeDigest).toHaveBeenCalledWith('SHA_256', 'hello', 'UTF_8');
+      expect(fetchedModel()).toBe('openai/gpt-oss-120b');
+    });
+
+    it('should ignore a model that is not on the allowlist', () => {
+      setupModelMocks();
+
+      Code.doPost({
+        postData: { contents: JSON.stringify({ p: 'hello', token: 'test-token', model: 'evil/model' }) }
+      });
+
+      expect(global.Utilities.computeDigest).toHaveBeenCalledWith('SHA_256', 'hello', 'UTF_8');
+      expect(fetchedModel()).toBe('openai/gpt-oss-120b');
+    });
+
+    it('should pass an allowlisted model from a legacy GET parameter to Groq', () => {
+      setupModelMocks();
+
+      Code.doGet({ parameter: { p: 'hello', token: 'test-token', model: 'openai/gpt-oss-20b' } });
+
+      expect(fetchedModel()).toBe('openai/gpt-oss-20b');
+    });
+
+    it('should pass a requested model through callGroq', () => {
+      const mockProperties = {
+        getProperty: vi.fn((name) => (name === 'GROQ_API_KEY' ? 'api-key' : null))
+      };
+      global.PropertiesService.getScriptProperties.mockReturnValue(mockProperties);
+      global.UrlFetchApp.fetch.mockReturnValue({
+        getContentText: vi.fn().mockReturnValue(JSON.stringify({
+          choices: [{ message: { content: 'groq answer' } }]
+        }))
+      });
+
+      Code.callGroq('hello', 'qwen/qwen3.8-27b');
+      expect(fetchedModel()).toBe('qwen/qwen3.8-27b');
+
+      Code.callGroq('hello', 'not-a-model');
+      const secondPayload = JSON.parse(global.UrlFetchApp.fetch.mock.calls[1][1].payload);
+      expect(secondPayload.model).toBe('openai/gpt-oss-120b');
+    });
+  });
 });
