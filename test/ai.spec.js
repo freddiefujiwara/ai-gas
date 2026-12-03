@@ -412,3 +412,103 @@ describe('HTTP dispatch between the Muse side and the Groq window', () => {
     expect(get({ p: 'hello', token: GROQ_TOKEN })).toEqual({ error: 'Unauthorized.' });
   });
 });
+
+describe('conversation kind (chat / translate)', () => {
+  const TRANSLATE_PROMPT =
+    '【翻訳依頼】次の文章の言語を自動判定して英語に翻訳してください。訳文のみを返してください。\n\nこんにちは';
+
+  it('stores the kind named in a groq ask and keeps translate out of the default list', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'groq', kind: 'translate', prompt: TRANSLATE_PROMPT });
+    expect(res.ok).toBe(true);
+
+    // the conversation list is chats only
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+    expect(get({ token: TOKEN, action: 'list', kind: 'chat' }).requests).toHaveLength(0);
+
+    // the translate history lists it, marked as translate
+    const translates = get({ token: TOKEN, action: 'list', kind: 'translate' });
+    expect(translates.requests).toHaveLength(1);
+    expect(translates.requests[0].id).toBe(res.id);
+    expect(translates.requests[0].kind).toBe('translate');
+
+    // the detail still opens, whatever the kind
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.ok).toBe(true);
+    expect(detail.kind).toBe('translate');
+    expect(detail.messages.map((m) => m.direction)).toEqual(['out', 'in']);
+  });
+
+  it('defaults a groq ask without a kind to chat', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'plain question' });
+    expect(res.ok).toBe(true);
+
+    const list = get({ token: TOKEN, action: 'list' });
+    expect(list.requests).toHaveLength(1);
+    expect(list.requests[0].kind).toBe('chat');
+    expect(get({ token: TOKEN, action: 'list', kind: 'translate' }).requests).toHaveLength(0);
+    expect(get({ token: TOKEN, action: 'result', id: res.id }).kind).toBe('chat');
+  });
+
+  it('records the kind named in register and rounds unknown kinds to chat', () => {
+    const tr = post({
+      token: TOKEN, action: 'register', engine: 'groq', kind: 'translate',
+      prompt: TRANSLATE_PROMPT, answer: 'Hello',
+    });
+    expect(tr.ok).toBe(true);
+    const bogus = post({
+      token: TOKEN, action: 'register', engine: 'groq', kind: 'essay',
+      prompt: 'plain registered question', answer: 'plain registered answer',
+    });
+    expect(bogus.ok).toBe(true);
+
+    const chats = get({ token: TOKEN, action: 'list' });
+    expect(chats.requests.map((r) => r.id)).toEqual([bogus.id]);
+    expect(chats.requests[0].kind).toBe('chat');
+    const translates = get({ token: TOKEN, action: 'list', kind: 'translate' });
+    expect(translates.requests.map((r) => r.id)).toEqual([tr.id]);
+    expect(get({ token: TOKEN, action: 'result', id: tr.id }).kind).toBe('translate');
+  });
+
+  it('classifies pre-kind rows by the translate marker on their first outgoing message', () => {
+    const requestsSheet = makeSheet('requests');
+    requestsSheet.rows.push(['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app']);
+    requestsSheet.rows.push(['legacy-t', '2026-11-25T00:00:00.000Z', 'replied', 1, '2026-11-25T00:00:00.000Z', '', 'groq', 'ai']);
+    requestsSheet.rows.push(['legacy-c', '2026-11-25T01:00:00.000Z', 'replied', 1, '2026-11-25T01:00:00.000Z', '', 'groq', 'ai']);
+    sheets.requests = requestsSheet;
+    const messagesSheet = makeSheet('messages');
+    messagesSheet.rows.push(['id', 'round', 'direction', 'text', 'at', 'msg_id', 'attachments']);
+    messagesSheet.rows.push(['legacy-t', 1, 'out', TRANSLATE_PROMPT, '2026-11-25T00:00:00.000Z', '', '']);
+    messagesSheet.rows.push(['legacy-t', 1, 'in', 'Hello', '2026-11-25T00:01:00.000Z', '', '']);
+    messagesSheet.rows.push(['legacy-c', 1, 'out', '普通の質問です', '2026-11-25T01:00:00.000Z', '', '']);
+    messagesSheet.rows.push(['legacy-c', 1, 'in', '普通の回答です', '2026-11-25T01:01:00.000Z', '', '']);
+    sheets.messages = messagesSheet;
+
+    // the kind column is migrated in, but the old rows stay empty
+    const chats = get({ token: TOKEN, action: 'list' });
+    expect(requestsSheet.rows[0]).toContain('kind');
+    expect(chats.requests.map((r) => r.id)).toEqual(['legacy-c']);
+    expect(chats.requests[0].kind).toBe('chat');
+
+    const translates = get({ token: TOKEN, action: 'list', kind: 'translate' });
+    expect(translates.requests.map((r) => r.id)).toEqual(['legacy-t']);
+    expect(translates.requests[0].kind).toBe('translate');
+
+    // and the legacy translate conversation still opens as translate
+    const detail = get({ token: TOKEN, action: 'result', id: 'legacy-t' });
+    expect(detail.ok).toBe(true);
+    expect(detail.kind).toBe('translate');
+  });
+
+  it('adds the kind column to a pre-kind requests sheet and reads old rows as chat', () => {
+    const sheet = makeSheet('requests');
+    sheet.rows.push(['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app']);
+    sheet.rows.push(['old-3', '2026-11-25T00:00:00.000Z', 'replied', 1, '2026-11-25T00:00:00.000Z', '', 'groq', 'ai']);
+    sheets.requests = sheet;
+
+    const list = get({ token: TOKEN, action: 'list' });
+    expect(sheet.rows[0]).toContain('kind');
+    expect(list.requests).toHaveLength(1);
+    expect(list.requests[0].kind).toBe('chat');
+    expect(get({ token: TOKEN, action: 'list', kind: 'translate' }).requests).toHaveLength(0);
+  });
+});
