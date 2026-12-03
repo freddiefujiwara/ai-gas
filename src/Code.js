@@ -40,6 +40,11 @@
  *     Answered by Groq on the spot; no mail is sent. An optional
  *     "model" field picks the Groq model (allowlist only; anything
  *     else falls back to the GROQ_MODEL property / the default).
+ *     An optional "kind" field ("translate"; anything else reads
+ *     as "chat") marks what the conversation is for: translate
+ *     conversations are kept out of the default list (below) and
+ *     listed with kind=translate instead. The register action
+ *     accepts the same field for the conversations it stores.
  *   POST {token, action:"answer", id, text}
  *     -> {"ok":true,"id":"<uuid>","status":"pending","round":2}
  *   POST {token, action:"rename", id, title}
@@ -54,6 +59,10 @@
  *                       "attachments":[{"name":"...","url":"...","fileId":"..."}]}]}
  *   GET  ?token=...&action=list
  *     -> {"ok":true,"requests":[{id,status,round,created_at,last_activity_at}]}
+ *     Lists chats only; &kind=translate lists translate
+ *     conversations instead. Conversations stored before the
+ *     kind column existed are classified by the marker at the
+ *     start of their first outgoing message.
  *   POST {action:"exchange_session", idToken}
  *     -> {"ok":true,"sessionToken":"...","expiresAt":"..."}
  *     The ID token is verified against Google's tokeninfo endpoint;
@@ -147,12 +156,26 @@ const POLL_HANDLER = 'collectReplies';
 const REQUESTS_SHEET = 'requests';
 const MESSAGES_SHEET = 'messages';
 const SESSIONS_SHEET = 'sessions';
-const REQUESTS_HEADERS = ['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app'];
+const REQUESTS_HEADERS = ['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app', 'kind'];
 // Conversations belong to the app that created them. The web
 // front is 'ai'; other clients name themselves in the register
 // action. Rows written before the app column existed read back
 // empty and belong to 'ai', the only app there was.
 const DEFAULT_APP = 'ai';
+// Conversations also carry a kind: 'chat' (the default) or
+// 'translate' (the translate panel's requests). The default list
+// shows chats only, so translate requests stay out of the
+// conversation list; the translate screen lists its own history
+// with kind=translate. Rows written before the kind column
+// existed read back empty and are chats, except pre-kind
+// translate requests, which kindOf recognizes by the marker at
+// the start of their first outgoing message (no data migration).
+const DEFAULT_KIND = 'chat';
+const TRANSLATE_KIND = 'translate';
+// The marker the /ai front end's translate panel puts at the
+// start of every translate request it builds (TRANSLATE_MARKER
+// in the front's src/lib/translate.js).
+const TRANSLATE_MARKER = '【翻訳依頼】';
 const MAX_TITLE_LENGTH = 100;
 const MESSAGES_HEADERS = ['id', 'round', 'direction', 'text', 'at', 'msg_id', 'attachments'];
 const API_FOLDER_NAME = 'API';
@@ -367,6 +390,16 @@ function ensureRequestsAppColumn(sheet) {
   sheet.getRange(1, headerRow.length + 1).setValue('app');
 }
 
+// Same migration again, for sheets created before requests
+// carried a kind (chat / translate).
+function ensureRequestsKindColumn(sheet) {
+  const values = sheet.getDataRange().getValues();
+  if (!values || values.length === 0) return;
+  const headerRow = values[0] || [];
+  if (headerRow.indexOf('kind') >= 0) return;
+  sheet.getRange(1, headerRow.length + 1).setValue('kind');
+}
+
 function getSheet(name, headers) {
   const ss = getSpreadsheet();
   let sheet = ss.getSheetByName(name);
@@ -378,6 +411,7 @@ function getSheet(name, headers) {
     ensureRequestsTitleColumn(sheet);
     ensureRequestsEngineColumn(sheet);
     ensureRequestsAppColumn(sheet);
+    ensureRequestsKindColumn(sheet);
   }
   if (name === MESSAGES_SHEET) ensureMessagesAttachmentsColumn(sheet);
   return sheet;
@@ -394,6 +428,27 @@ function engineOf(request) {
 // was at the time.
 function appOf(request) {
   return request && request.app ? String(request.app) : DEFAULT_APP;
+}
+
+// The kind a caller names in ask / register: only 'translate' is
+// special; anything else (including nothing) is a plain chat.
+function normalizeKind(kind) {
+  return kind === TRANSLATE_KIND ? TRANSLATE_KIND : DEFAULT_KIND;
+}
+
+// Requests created before the kind column existed read back with
+// an empty kind. They are chats, except translate requests from
+// before the column existed, whose first outgoing message starts
+// with the translate panel's marker; those read as translate so
+// the default list stays chat-only without migrating any rows.
+// firstOutText is that first outgoing message's full text when
+// the caller has it (the list does; a bare request row does not).
+function kindOf(request, firstOutText) {
+  if (request && request.kind) return normalizeKind(String(request.kind));
+  if (typeof firstOutText === 'string' && firstOutText.startsWith(TRANSLATE_MARKER)) {
+    return TRANSLATE_KIND;
+  }
+  return DEFAULT_KIND;
 }
 
 function readRows(sheet) {
@@ -596,10 +651,10 @@ function hasPendingRequests() {
 
 // ---------------------------------------------------------------- actions
 
-function doAsk(prompt, engine, model) {
+function doAsk(prompt, engine, model, kind) {
   const text = String(prompt || '').trim();
   if (!text) throw new Error('prompt is empty');
-  if (engine === 'groq') return doGroqAsk(text, model);
+  if (engine === 'groq') return doGroqAsk(text, model, kind);
   if (text.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
 
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
@@ -616,7 +671,7 @@ function doAsk(prompt, engine, model) {
     id, round: 1, to: getMuseEmail(), subject: subjectFor(id, text), message: text,
   });
   if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the request');
-  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'muse', DEFAULT_APP]);
+  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'muse', DEFAULT_APP, normalizeKind(kind)]);
   appendMessage(id, 1, 'out', text, now, '');
   syncPollingTrigger(true);
   return { ok: true, id, status: 'pending' };
@@ -628,11 +683,11 @@ function doAsk(prompt, engine, model) {
 // conversation, already in the replied state. The response carries
 // the answer itself, so the front can show it without a second
 // round trip to the result action (which stays as the fallback).
-function doGroqAsk(text, model) {
+function doGroqAsk(text, model, kind) {
   if (text.length > GROQ_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
   const result = fetchGroqCompletion([{ role: 'user', content: text }], model);
   if (result.status !== 'success') throw new Error(result.content);
-  const id = storeGroqExchange(text, result.content, DEFAULT_APP);
+  const id = storeGroqExchange(text, result.content, DEFAULT_APP, kind);
   return { ok: true, id, status: 'replied', round: 1, engine: 'groq', answer: result.content };
 }
 
@@ -642,11 +697,11 @@ function doGroqAsk(text, model) {
 // Groq call made here) and doRegister (the client called Groq
 // itself and reports the exchange), so both look the same in the
 // list and the history.
-function storeGroqExchange(text, answerText, app) {
+function storeGroqExchange(text, answerText, app, kind) {
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   const now = new Date();
   const id = Utilities.getUuid();
-  sheet.appendRow([id, now.toISOString(), 'replied', 1, now.toISOString(), '', 'groq', app]);
+  sheet.appendRow([id, now.toISOString(), 'replied', 1, now.toISOString(), '', 'groq', app, normalizeKind(kind)]);
   appendMessage(id, 1, 'out', text, now, '');
   appendMessage(id, 1, 'in', answerText, new Date(), '');
   return id;
@@ -684,7 +739,9 @@ function doGroqKey() {
 // name its app (default: the web front's); the value is recorded
 // on the request, and list / result keep each app's conversations
 // separate. Appending to an existing conversation keeps that
-// conversation's app; naming a different one is refused.
+// conversation's app; naming a different one is refused. A kind
+// named for a new conversation is recorded the same way as in
+// ask; appending keeps the conversation's own kind.
 function doRegister(body) {
   const engine = body.engine || 'groq';
   if (engine !== 'groq') throw new Error('register only supports groq conversations');
@@ -699,7 +756,7 @@ function doRegister(body) {
   }
   if (!body.id) {
     const app = namedApp || DEFAULT_APP;
-    const id = storeGroqExchange(text, answerText, app);
+    const id = storeGroqExchange(text, answerText, app, body.kind);
     return { ok: true, id, status: 'replied', round: 1, engine: 'groq', app };
   }
   const { sheet, request } = findRequest(body.id);
@@ -762,17 +819,22 @@ function doResult(id, app) {
   // ('ai') conversations and the pre-app legacy rows.
   const target = app ? String(app) : DEFAULT_APP;
   if (appOf(request) !== target) throw new Error('request not found');
+  // The detail opens whatever the kind: kind only decides which
+  // list a conversation appears in.
+  const messages = readMessages(id);
+  const firstOut = messages.find((m) => m.direction === 'out');
   return {
     ok: true,
     id: request.id,
     title: request.title ? String(request.title) : '',
     engine: engineOf(request),
     app: appOf(request),
+    kind: kindOf(request, firstOut ? String(firstOut.text || '') : ''),
     status: request.status,
     round: Number(request.round || 1),
     created_at: request.created_at instanceof Date ? request.created_at.toISOString() : String(request.created_at),
     last_activity_at: request.last_activity_at instanceof Date ? request.last_activity_at.toISOString() : String(request.last_activity_at),
-    messages: readMessages(id),
+    messages,
   };
 }
 
@@ -781,21 +843,37 @@ function previewOf(text) {
   return line.slice(0, 50);
 }
 
-function firstOutPreviewById() {
+function firstOutTextById() {
   const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   const map = new Map();
   readRows(sheet).forEach((m) => {
-    if (m.direction === 'out' && !map.has(m.id)) map.set(m.id, previewOf(m.text));
+    if (m.direction === 'out' && !map.has(m.id)) map.set(m.id, String(m.text || ''));
   });
   return map;
 }
 
-function doList(app) {
+function firstOutPreviewById() {
+  const map = new Map();
+  firstOutTextById().forEach((text, id) => map.set(id, previewOf(text)));
+  return map;
+}
+
+// Without a kind parameter the list is the conversation list:
+// chats only, so the translate panel's requests stay out of it.
+// kind=translate lists the translate history instead; kind=chat
+// names the default explicitly. Pre-kind rows are classified by
+// kindOf, which recognizes old translate requests by their
+// marker, so no rows need migrating.
+function doList(app, kind) {
   const target = app ? String(app) : DEFAULT_APP;
+  const wanted = kind ? normalizeKind(String(kind)) : DEFAULT_KIND;
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
-  const previews = firstOutPreviewById();
+  const firstOuts = firstOutTextById();
+  const previews = new Map();
+  firstOuts.forEach((text, id) => previews.set(id, previewOf(text)));
   const requests = readRows(sheet)
     .filter((r) => appOf(r) === target)
+    .filter((r) => kindOf(r, firstOuts.get(r.id)) === wanted)
     .slice(-LIST_LIMIT)
     .reverse()
     .map((r) => ({
@@ -803,6 +881,7 @@ function doList(app) {
       title: r.title ? String(r.title) : '',
       engine: engineOf(r),
       app: appOf(r),
+      kind: kindOf(r, firstOuts.get(r.id)),
       preview: previews.get(r.id) || '',
       status: r.status,
       round: Number(r.round || 1),
@@ -1185,7 +1264,7 @@ export function doGet(e) {
     }
     if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
     if (params.action === 'result') return jsonOut(doResult(params.id, params.app));
-    if (params.action === 'list') return jsonOut(doList(params.app));
+    if (params.action === 'list') return jsonOut(doList(params.app, params.kind));
     return fail(new Error('unknown action'));
   } catch (err) {
     return fail(err);
@@ -1223,7 +1302,7 @@ export function doPost(e) {
         return jsonOut(doGroqKey());
       }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
-      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model));
+      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind));
       if (body.action === 'register') return jsonOut(doRegister(body));
       if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model));
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
@@ -1278,4 +1357,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
