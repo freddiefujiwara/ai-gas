@@ -163,6 +163,24 @@ describe('gmail bridge routing', () => {
     expect(detail.messages.map((m) => [m.direction, m.text])).toEqual([['out', 'hello bridge']]);
   });
 
+  it('does not include an answer in the Muse ask response', () => {
+    const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
+    expect(res.status).toBe('pending');
+    expect(res).not.toHaveProperty('answer');
+  });
+
+  it('refuses to register a groq exchange into a Muse conversation', () => {
+    const asked = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });
+    const res = post({
+      token: TOKEN, action: 'register', engine: 'groq', id: asked.id,
+      prompt: 'client prompt', answer: 'client answer',
+    });
+    expect(res.ok).toBe(false);
+    const detail = get({ token: TOKEN, action: 'result', id: asked.id });
+    expect(detail.status).toBe('pending');
+    expect(detail.messages.map((m) => [m.direction, m.text])).toEqual([['out', 'hello bridge']]);
+  });
+
   it('stores nothing when the bridge cannot confirm the send', () => {
     bridgeHandler = () => ({ ok: false, error: 'delivery_unconfirmed' });
     const res = post({ token: TOKEN, action: 'ask', prompt: 'hello bridge' });

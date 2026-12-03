@@ -131,7 +131,7 @@ function get(params) {
 describe('groq conversations through the ask/answer API', () => {
   it('answers a groq ask on the spot and stores the exchange', () => {
     const res = post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'hello groq' });
-    expect(res).toEqual({ ok: true, id: 'uuid-1', status: 'replied', round: 1, engine: 'groq' });
+    expect(res).toEqual({ ok: true, id: 'uuid-1', status: 'replied', round: 1, engine: 'groq', answer: 'groq answer' });
     expect(sentMail).toHaveLength(0);
 
     const detail = get({ token: TOKEN, action: 'result', id: res.id });
@@ -145,6 +145,113 @@ describe('groq conversations through the ask/answer API', () => {
     const list = get({ token: TOKEN, action: 'list' });
     expect(list.requests).toHaveLength(1);
     expect(list.requests[0].engine).toBe('groq');
+  });
+
+  it('includes the answer text in the groq ask response', () => {
+    groqAnswer = 'the translated text';
+    const res = post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'translate me' });
+    expect(res.status).toBe('replied');
+    expect(res.answer).toBe('the translated text');
+  });
+
+  it('registers a client-side groq exchange as a new conversation', () => {
+    const res = post({
+      token: TOKEN, action: 'register', engine: 'groq', model: 'openai/gpt-oss-20b',
+      prompt: 'translate me', answer: 'the translated text',
+    });
+    expect(res).toEqual({ ok: true, id: 'uuid-1', status: 'replied', round: 1, engine: 'groq', app: 'ai' });
+    // the client already called Groq itself; the server must not
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(sentMail).toHaveLength(0);
+
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.engine).toBe('groq');
+    expect(detail.status).toBe('replied');
+    expect(detail.messages.map((m) => [m.direction, m.text])).toEqual([
+      ['out', 'translate me'],
+      ['in', 'the translated text'],
+    ]);
+
+    const list = get({ token: TOKEN, action: 'list' });
+    expect(list.requests).toHaveLength(1);
+    expect(list.requests[0].engine).toBe('groq');
+  });
+
+  it('appends a registered exchange to an existing groq conversation', () => {
+    const first = post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'first' });
+    const res = post({
+      token: TOKEN, action: 'register', engine: 'groq', id: first.id,
+      prompt: 'follow up', answer: 'registered answer',
+    });
+    expect(res).toEqual({ ok: true, id: first.id, status: 'replied', round: 2, engine: 'groq', app: 'ai' });
+
+    const detail = get({ token: TOKEN, action: 'result', id: first.id });
+    expect(detail.round).toBe(2);
+    expect(detail.messages.map((m) => [m.round, m.direction, m.text])).toEqual([
+      [1, 'out', 'first'],
+      [1, 'in', 'groq answer'],
+      [2, 'out', 'follow up'],
+      [2, 'in', 'registered answer'],
+    ]);
+  });
+
+  it('records the app named in register and keeps other apps out of the default list', () => {
+    const res = post({
+      token: TOKEN, action: 'register', engine: 'groq', app: 'other-app',
+      prompt: 'other app prompt', answer: 'other app answer',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.app).toBe('other-app');
+
+    // the web front's default views must not see it
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+    expect(get({ token: TOKEN, action: 'result', id: res.id }).ok).toBe(false);
+
+    // naming the app returns exactly its own conversations
+    const list = get({ token: TOKEN, action: 'list', app: 'other-app' });
+    expect(list.requests).toHaveLength(1);
+    expect(list.requests[0].id).toBe(res.id);
+    expect(list.requests[0].app).toBe('other-app');
+    const detail = get({ token: TOKEN, action: 'result', id: res.id, app: 'other-app' });
+    expect(detail.ok).toBe(true);
+    expect(detail.app).toBe('other-app');
+    expect(detail.messages.map((m) => m.text)).toEqual(['other app prompt', 'other app answer']);
+  });
+
+  it('keeps the conversation app on append and refuses a mismatched app', () => {
+    const first = post({
+      token: TOKEN, action: 'register', engine: 'groq', app: 'other-app',
+      prompt: 'first', answer: 'first answer',
+    });
+    const appended = post({
+      token: TOKEN, action: 'register', engine: 'groq', app: 'other-app', id: first.id,
+      prompt: 'second', answer: 'second answer',
+    });
+    expect(appended).toEqual({ ok: true, id: first.id, status: 'replied', round: 2, engine: 'groq', app: 'other-app' });
+    const refused = post({
+      token: TOKEN, action: 'register', engine: 'groq', app: 'ai', id: first.id,
+      prompt: 'third', answer: 'third answer',
+    });
+    expect(refused.ok).toBe(false);
+    const detail = get({ token: TOKEN, action: 'result', id: first.id, app: 'other-app' });
+    expect(detail.messages).toHaveLength(4);
+  });
+
+  it('refuses to register into an unknown conversation', () => {
+    const res = post({
+      token: TOKEN, action: 'register', engine: 'groq', id: 'no-such-id',
+      prompt: 'hi', answer: 'hello',
+    });
+    expect(res.ok).toBe(false);
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+  });
+
+  it('refuses register without credentials or with an empty exchange', () => {
+    expect(post({ action: 'register', engine: 'groq', prompt: 'hi', answer: 'hello' }).ok).toBe(false);
+    expect(post({ token: TOKEN, action: 'register', engine: 'groq', prompt: '', answer: 'hello' }).ok).toBe(false);
+    expect(post({ token: TOKEN, action: 'register', engine: 'groq', prompt: 'hi', answer: '' }).ok).toBe(false);
+    expect(post({ token: TOKEN, action: 'register', engine: 'Muse', prompt: 'hi', answer: 'hello' }).ok).toBe(false);
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
   });
 
   it('sends the stored history with a groq follow-up', () => {
@@ -231,6 +338,20 @@ describe('engine column migration', () => {
     expect(sheet.rows[0]).toContain('engine');
     expect(list.requests).toHaveLength(1);
     expect(list.requests[0].engine).toBe('muse');
+  });
+
+  it('adds the app column to a pre-app requests sheet and reads old rows as ai', () => {
+    const sheet = makeSheet('requests');
+    sheet.rows.push(['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine']);
+    sheet.rows.push(['old-2', '2026-11-25T00:00:00.000Z', 'replied', 1, '2026-11-25T00:00:00.000Z', '', 'groq']);
+    sheets.requests = sheet;
+
+    const list = get({ token: TOKEN, action: 'list' });
+    expect(sheet.rows[0]).toContain('app');
+    expect(list.requests).toHaveLength(1);
+    expect(list.requests[0].app).toBe('ai');
+    // and a named app's list does not pick the legacy row up
+    expect(get({ token: TOKEN, action: 'list', app: 'other-app' }).requests).toHaveLength(0);
   });
 });
 

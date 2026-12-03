@@ -147,7 +147,12 @@ const POLL_HANDLER = 'collectReplies';
 const REQUESTS_SHEET = 'requests';
 const MESSAGES_SHEET = 'messages';
 const SESSIONS_SHEET = 'sessions';
-const REQUESTS_HEADERS = ['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine'];
+const REQUESTS_HEADERS = ['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app'];
+// Conversations belong to the app that created them. The web
+// front is 'ai'; other clients name themselves in the register
+// action. Rows written before the app column existed read back
+// empty and belong to 'ai', the only app there was.
+const DEFAULT_APP = 'ai';
 const MAX_TITLE_LENGTH = 100;
 const MESSAGES_HEADERS = ['id', 'round', 'direction', 'text', 'at', 'msg_id', 'attachments'];
 const API_FOLDER_NAME = 'API';
@@ -352,6 +357,16 @@ function ensureRequestsEngineColumn(sheet) {
   sheet.getRange(1, headerRow.length + 1).setValue('engine');
 }
 
+// Same migration again, for sheets created before requests
+// carried the owning app's name.
+function ensureRequestsAppColumn(sheet) {
+  const values = sheet.getDataRange().getValues();
+  if (!values || values.length === 0) return;
+  const headerRow = values[0] || [];
+  if (headerRow.indexOf('app') >= 0) return;
+  sheet.getRange(1, headerRow.length + 1).setValue('app');
+}
+
 function getSheet(name, headers) {
   const ss = getSpreadsheet();
   let sheet = ss.getSheetByName(name);
@@ -362,6 +377,7 @@ function getSheet(name, headers) {
   if (name === REQUESTS_SHEET) {
     ensureRequestsTitleColumn(sheet);
     ensureRequestsEngineColumn(sheet);
+    ensureRequestsAppColumn(sheet);
   }
   if (name === MESSAGES_SHEET) ensureMessagesAttachmentsColumn(sheet);
   return sheet;
@@ -371,6 +387,13 @@ function getSheet(name, headers) {
 // Muse request) read back with an empty engine; they are Muse.
 function engineOf(request) {
   return request && request.engine === 'groq' ? 'groq' : 'muse';
+}
+
+// Requests created before the app column existed read back with
+// an empty app; they belong to the web front, the only app there
+// was at the time.
+function appOf(request) {
+  return request && request.app ? String(request.app) : DEFAULT_APP;
 }
 
 function readRows(sheet) {
@@ -593,7 +616,7 @@ function doAsk(prompt, engine, model) {
     id, round: 1, to: getMuseEmail(), subject: subjectFor(id, text), message: text,
   });
   if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the request');
-  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'muse']);
+  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'muse', DEFAULT_APP]);
   appendMessage(id, 1, 'out', text, now, '');
   syncPollingTrigger(true);
   return { ok: true, id, status: 'pending' };
@@ -602,18 +625,90 @@ function doAsk(prompt, engine, model) {
 // A Groq conversation is answered on the spot: the Groq call runs
 // BEFORE anything is stored, so a failed call leaves no rows behind.
 // The exchange is then written to the same sheets as a Muse
-// conversation, already in the replied state.
+// conversation, already in the replied state. The response carries
+// the answer itself, so the front can show it without a second
+// round trip to the result action (which stays as the fallback).
 function doGroqAsk(text, model) {
   if (text.length > GROQ_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
   const result = fetchGroqCompletion([{ role: 'user', content: text }], model);
   if (result.status !== 'success') throw new Error(result.content);
+  const id = storeGroqExchange(text, result.content, DEFAULT_APP);
+  return { ok: true, id, status: 'replied', round: 1, engine: 'groq', answer: result.content };
+}
+
+// Writes one completed Groq exchange (a prompt and its answer) as
+// a new conversation in the replied state and returns its id. The
+// storage format is shared by doGroqAsk (the answer comes from the
+// Groq call made here) and doRegister (the client called Groq
+// itself and reports the exchange), so both look the same in the
+// list and the history.
+function storeGroqExchange(text, answerText, app) {
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   const now = new Date();
   const id = Utilities.getUuid();
-  sheet.appendRow([id, now.toISOString(), 'replied', 1, now.toISOString(), '', 'groq']);
+  sheet.appendRow([id, now.toISOString(), 'replied', 1, now.toISOString(), '', 'groq', app]);
   appendMessage(id, 1, 'out', text, now, '');
-  appendMessage(id, 1, 'in', result.content, new Date(), '');
-  return { ok: true, id, status: 'replied', round: 1, engine: 'groq' };
+  appendMessage(id, 1, 'in', answerText, new Date(), '');
+  return id;
+}
+
+// Appends one completed Groq exchange as the next round of an
+// existing Groq conversation and returns the new round number.
+function appendGroqExchange(sheet, request, text, answerText) {
+  const now = new Date();
+  const round = Number(request.round || 1) + 1;
+  appendMessage(request.id, round, 'out', text, now, '');
+  appendMessage(request.id, round, 'in', answerText, new Date(), '');
+  updateRequest(sheet, request, { status: 'replied', round, last_activity_at: now.toISOString() });
+  return round;
+}
+
+// Hands the owner's Groq API key to a logged-in client, so the
+// front can call Groq directly (and register the result through
+// doRegister) instead of waiting on a server-side round trip. The
+// doPost dispatch gates this on a live web session only: the shared
+// API token must not be enough to pull the key out.
+function doGroqKey() {
+  const apiKey = getProp('GROQ_API_KEY');
+  if (!apiKey) throw new Error('GROQ_API_KEY is not set');
+  return { ok: true, apiKey };
+}
+
+// Registers a Groq exchange the client completed itself. Without
+// an id it becomes a new conversation (the translate panel's
+// shape); with the id of an existing Groq conversation the pair is
+// appended as its next round, so the stored messages keep stacking
+// in order (the client resends the history to Groq itself and
+// passes only the newest exchange here). The model is accepted for
+// symmetry with ask but, as there, is not stored. The caller may
+// name its app (default: the web front's); the value is recorded
+// on the request, and list / result keep each app's conversations
+// separate. Appending to an existing conversation keeps that
+// conversation's app; naming a different one is refused.
+function doRegister(body) {
+  const engine = body.engine || 'groq';
+  if (engine !== 'groq') throw new Error('register only supports groq conversations');
+  const text = String(body.prompt || '').trim();
+  if (!text) throw new Error('prompt is empty');
+  if (text.length > GROQ_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
+  const answerText = String(body.answer || '');
+  if (!answerText.trim()) throw new Error('answer is empty');
+  const namedApp = body.app == null ? '' : String(body.app).trim();
+  if (namedApp && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,49}$/.test(namedApp)) {
+    throw new Error('app is invalid');
+  }
+  if (!body.id) {
+    const app = namedApp || DEFAULT_APP;
+    const id = storeGroqExchange(text, answerText, app);
+    return { ok: true, id, status: 'replied', round: 1, engine: 'groq', app };
+  }
+  const { sheet, request } = findRequest(body.id);
+  if (!request) throw new Error('request not found');
+  if (engineOf(request) !== 'groq') throw new Error('not a groq conversation');
+  const app = appOf(request);
+  if (namedApp && namedApp !== app) throw new Error('app does not match the conversation');
+  const round = appendGroqExchange(sheet, request, text, answerText);
+  return { ok: true, id: request.id, status: 'replied', round, engine: 'groq', app };
 }
 
 // A follow-up on a Groq conversation: Groq itself is stateless, so
@@ -629,11 +724,7 @@ function doGroqAnswer(sheet, request, body, model) {
   history.push({ role: 'user', content: body });
   const result = fetchGroqCompletion(history, model);
   if (result.status !== 'success') throw new Error(result.content);
-  const now = new Date();
-  const round = Number(request.round || 1) + 1;
-  appendMessage(request.id, round, 'out', body, now, '');
-  appendMessage(request.id, round, 'in', result.content, new Date(), '');
-  updateRequest(sheet, request, { status: 'replied', round, last_activity_at: now.toISOString() });
+  const round = appendGroqExchange(sheet, request, body, result.content);
   return { ok: true, id: request.id, status: 'replied', round, engine: 'groq' };
 }
 
@@ -663,14 +754,20 @@ function doAnswer(id, text, model) {
   return { ok: true, id, status: 'pending', round };
 }
 
-function doResult(id) {
+function doResult(id, app) {
   const { request } = findRequest(id);
   if (!request) throw new Error('request not found');
+  // A conversation is only visible to its own app; without an app
+  // parameter the caller is the web front, which sees its own
+  // ('ai') conversations and the pre-app legacy rows.
+  const target = app ? String(app) : DEFAULT_APP;
+  if (appOf(request) !== target) throw new Error('request not found');
   return {
     ok: true,
     id: request.id,
     title: request.title ? String(request.title) : '',
     engine: engineOf(request),
+    app: appOf(request),
     status: request.status,
     round: Number(request.round || 1),
     created_at: request.created_at instanceof Date ? request.created_at.toISOString() : String(request.created_at),
@@ -693,16 +790,19 @@ function firstOutPreviewById() {
   return map;
 }
 
-function doList() {
+function doList(app) {
+  const target = app ? String(app) : DEFAULT_APP;
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   const previews = firstOutPreviewById();
   const requests = readRows(sheet)
+    .filter((r) => appOf(r) === target)
     .slice(-LIST_LIMIT)
     .reverse()
     .map((r) => ({
       id: r.id,
       title: r.title ? String(r.title) : '',
       engine: engineOf(r),
+      app: appOf(r),
       preview: previews.get(r.id) || '',
       status: r.status,
       round: Number(r.round || 1),
@@ -1084,8 +1184,8 @@ export function doGet(e) {
       return doRss();
     }
     if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
-    if (params.action === 'result') return jsonOut(doResult(params.id));
-    if (params.action === 'list') return jsonOut(doList());
+    if (params.action === 'result') return jsonOut(doResult(params.id, params.app));
+    if (params.action === 'list') return jsonOut(doList(params.app));
     return fail(new Error('unknown action'));
   } catch (err) {
     return fail(err);
@@ -1115,8 +1215,16 @@ export function doPost(e) {
         if (!isReportAuthorized(body.token)) return fail(new Error('unauthorized'));
         return jsonOut(doReport(body.subject, body.body));
       }
+      if (body.action === 'groqKey') {
+        // Session-only, stricter than the gate below: handing out
+        // the Groq API key requires a logged-in web session, never
+        // the shared API token alone.
+        if (!validateSession(body.sessionToken)) return fail(new Error('unauthorized'));
+        return jsonOut(doGroqKey());
+      }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
       if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model));
+      if (body.action === 'register') return jsonOut(doRegister(body));
       if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model));
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
       if (body.action === 'delete') return jsonOut(doDeleteRequest(body.id));
@@ -1170,4 +1278,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, engineOf, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
