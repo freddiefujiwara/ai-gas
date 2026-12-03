@@ -12,10 +12,13 @@
  * and serves it back over HTTP. Conversations can continue in the
  * same mail thread.
  *
- * Groq side: the legacy groq-gas interface is kept unchanged for its
+ * Groq side: the legacy groq-gas interface is kept for its
  * callers (xuexi-gas, time-table-gas): GET ?p=<prompt>&token=... or
  * POST {"p": "...", "token": "..."} (or a raw text body) answers with
- * {"prompt": ..., "answer": ..., "cached": ...}. It authenticates
+ * {"prompt": ..., "answer": ..., "cached": ...}. An optional "model"
+ * field (POST body, or &model= on GET) picks the Groq model under
+ * the same allowlist as ask/answer; anything else falls back to the
+ * GROQ_MODEL property / the default. It authenticates
  * with the GROQ_TOKEN script property (the value the former groq-gas
  * kept in its API_TOKEN), fails closed while unset, and caches
  * answers for 6 hours. The web front end can also hold Groq
@@ -153,8 +156,9 @@ const GROQ_MAX_PROMPT_LENGTH = 20000;
 const GROQ_CACHE_TTL_SECONDS = 21600;
 const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_DEFAULT_MODEL = 'openai/gpt-oss-120b';
-// Models a caller may name in an ask/answer "model" field (the web
-// front end's model select). Anything not listed here is ignored and
+// Models a caller may name in a "model" field: the web front end's
+// model select (ask/answer) and the legacy Groq window alike.
+// Anything not listed here is ignored and
 // the GROQ_MODEL property (or the default above) wins, so a stale or
 // hand-crafted request can never point the key at an arbitrary model.
 // The list mirrors Groq's developer-accessible chat models; the
@@ -1021,19 +1025,28 @@ function fetchGroqCompletion(messages, requestedModel) {
   }
 }
 
-function callGroq(prompt) {
-  return fetchGroqCompletion([{ role: 'user', content: prompt }]);
+function callGroq(prompt, requestedModel) {
+  return fetchGroqCompletion([{ role: 'user', content: prompt }], requestedModel);
 }
 
 // The legacy single-prompt answer, with the 6-hour script cache.
-function answerPrompt(prompt, useCache) {
+// An explicitly requested model is allowlist-checked downstream in
+// resolveGroqModel; when one is given it also namespaces the cache
+// key, so an answer cached under one model is never served for a
+// request naming another. Without an explicit model the key is
+// exactly what it has always been.
+function answerPrompt(prompt, useCache, requestedModel) {
   const cache = CacheService.getScriptCache();
-  const cacheKey = buildCacheKey(prompt);
+  const hasExplicitModel =
+    typeof requestedModel === 'string' && GROQ_ALLOWED_MODELS.includes(requestedModel);
+  const cacheKey = hasExplicitModel
+    ? buildCacheKey(requestedModel + '\n' + prompt)
+    : buildCacheKey(prompt);
   const cachedResponse = useCache ? cache.get(cacheKey) : null;
   let result = parseCachedResponse(cachedResponse);
   const isCached = result !== null;
   if (!result) {
-    result = callGroq(prompt);
+    result = callGroq(prompt, requestedModel);
     if (result.status === 'success') {
       cache.put(cacheKey, JSON.stringify(result), GROQ_CACHE_TTL_SECONDS);
     }
@@ -1063,7 +1076,7 @@ export function doGet(e) {
   if (!params.action) {
     const error = validateGroqRequest(params.p, params.token);
     if (error) return jsonOut({ error });
-    return jsonOut(answerPrompt(params.p, params.cache !== 'no'));
+    return jsonOut(answerPrompt(params.p, params.cache !== 'no', params.model));
   }
   try {
     if (params.action === 'rss') {
@@ -1126,7 +1139,7 @@ export function doPost(e) {
   const providedToken = isPlainObject ? body.token || params.token : params.token;
   const error = validateGroqRequest(prompt, providedToken);
   if (error) return jsonOut({ error });
-  return jsonOut(answerPrompt(prompt, true));
+  return jsonOut(answerPrompt(prompt, true, isPlainObject ? body.model : undefined));
 }
 
 // ---------------------------------------------------------------- setup
