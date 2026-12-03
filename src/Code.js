@@ -80,6 +80,9 @@
  *
  * Status flow: pending -> replied (a reply was collected) or timeout
  * (no reply within TIMEOUT_MINUTES of the last outgoing message).
+ * Collection keeps watching a timeout request for
+ * TIMEOUT_COLLECT_HOURS after its last outgoing message, and a reply
+ * found inside that window moves it back to replied.
  * "answer" moves a replied/timeout request back to pending.
  *
  * "answer" never uses a bare GmailThread.reply(): that addresses the
@@ -94,7 +97,8 @@
  * tag, not just the first search hit.
  *
  * Reply collection runs on a 1-minute time trigger that exists ONLY
- * while at least one request is pending (adaptive polling): consumer
+ * while at least one request is still collectable (pending, or
+ * timed out inside its collection window; adaptive polling): consumer
  * accounts share a 90 min/day trigger-runtime budget across all of the
  * owner's projects, so an always-on 1-minute poll would drain it.
  *
@@ -145,6 +149,11 @@
  */
 
 const TIMEOUT_MINUTES = 10;
+// A timed-out request keeps being collected for this long after its
+// last outgoing message: real work can take far longer than
+// TIMEOUT_MINUTES, and a reply that arrives inside this window
+// still belongs to the conversation.
+const TIMEOUT_COLLECT_HOURS = 24;
 const RETENTION_DAYS = 30;
 const MAX_PROMPT_LENGTH = 4000;
 const DAILY_ASK_LIMIT = 50;
@@ -649,6 +658,27 @@ function hasPendingRequests() {
   return readRows(sheet).some((r) => r.status === 'pending');
 }
 
+// The requests reply collection still watches: pending ones, plus
+// timed-out ones whose last outgoing message is no older than
+// TIMEOUT_COLLECT_HOURS. The window is measured from
+// last_activity_at, which a timeout transition leaves untouched,
+// so a request already in timeout when this is deployed is covered
+// as long as its last outgoing message is inside the window.
+function isCollectableRequest(request, now) {
+  if (request.status === 'pending') return true;
+  if (request.status !== 'timeout') return false;
+  const last = request.last_activity_at instanceof Date
+    ? request.last_activity_at
+    : new Date(request.last_activity_at);
+  return now.getTime() - last.getTime() <= TIMEOUT_COLLECT_HOURS * 60 * 60 * 1000;
+}
+
+function hasCollectableRequests() {
+  const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
+  const now = new Date();
+  return readRows(sheet).some((r) => isCollectableRequest(r, now));
+}
+
 // ---------------------------------------------------------------- actions
 
 function doAsk(prompt, engine, model, kind) {
@@ -914,7 +944,7 @@ function doDeleteRequest(id) {
     .sort((a, b) => b - a)
     .forEach((row) => messagesSheet.deleteRow(row));
   sheet.deleteRow(request._row);
-  syncPollingTrigger(hasPendingRequests());
+  syncPollingTrigger(hasCollectableRequests());
   return { ok: true, id: request.id };
 }
 
@@ -1035,10 +1065,10 @@ export function collectReplies() {
     const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
     const requests = readRows(sheet);
     const now = new Date();
-    let anyPending = false;
+    let anyCollectable = false;
 
     requests.forEach((request) => {
-      if (request.status !== 'pending') return;
+      if (!isCollectableRequest(request, now)) return;
       const seen = collectedMsgIds(request.id);
       let gotReply = false;
       const result = gmailBridgeCall('bridge_replies', {
@@ -1054,22 +1084,27 @@ export function collectReplies() {
         appendMessage(request.id, Number(request.round || 1), 'in', String(reply.message || ''), new Date(reply.receivedAt), reply.id, attachments);
         gotReply = true;
       });
+      let status = request.status;
       if (gotReply) {
         updateRequest(sheet, request, { status: 'replied', last_activity_at: now.toISOString() });
-      } else {
+        status = 'replied';
+      } else if (request.status === 'pending') {
         const last = request.last_activity_at instanceof Date
           ? request.last_activity_at
           : new Date(request.last_activity_at);
         if (now.getTime() - last.getTime() > TIMEOUT_MINUTES * 60 * 1000) {
           updateRequest(sheet, request, { status: 'timeout' });
-        } else {
-          anyPending = true;
+          status = 'timeout';
         }
       }
+      // Whatever is still collectable after this pass (a pending
+      // request, or a timed-out one inside its window, including
+      // one that timed out just now) keeps the polling trigger.
+      if (isCollectableRequest({ ...request, status }, now)) anyCollectable = true;
     });
 
     purgeOldRows(now);
-    syncPollingTrigger(anyPending || hasPendingRequests());
+    syncPollingTrigger(anyCollectable || hasCollectableRequests());
   } finally {
     lock.releaseLock();
   }
@@ -1357,4 +1392,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient };

@@ -276,6 +276,59 @@ describe('collectReplies', () => {
     vi.setSystemTime(new Date('2026-11-25T00:11:00Z'));
     Code.collectReplies();
     expect(get({ token: TOKEN, action: 'result', id }).status).toBe('timeout');
+    // the request is still inside its collection window, so the
+    // polling trigger stays alive for a late reply
+    expect(triggers.length).toBe(1);
+  });
+
+  it('keeps a timed-out request timeout and keeps polling inside the window', () => {
+    const { id } = post({ token: TOKEN, action: 'ask', prompt: 'Question' });
+    vi.setSystemTime(new Date('2026-11-25T00:11:00Z'));
+    Code.collectReplies();
+    expect(get({ token: TOKEN, action: 'result', id }).status).toBe('timeout');
+
+    vi.setSystemTime(new Date('2026-11-25T02:00:00Z'));
+    Code.collectReplies();
+    expect(get({ token: TOKEN, action: 'result', id }).status).toBe('timeout');
+    expect(triggers.length).toBe(1);
+  });
+
+  it('collects a reply that arrives after the timeout and marks it replied', () => {
+    const { id } = post({ token: TOKEN, action: 'ask', prompt: 'Question' });
+    vi.setSystemTime(new Date('2026-11-25T00:11:00Z'));
+    Code.collectReplies();
+    expect(get({ token: TOKEN, action: 'result', id }).status).toBe('timeout');
+
+    bridgeReplies = [bridgeReply({ id: 'reply-late', message: 'Late answer' })];
+    vi.setSystemTime(new Date('2026-11-25T05:00:00Z'));
+    Code.collectReplies();
+
+    const res = get({ token: TOKEN, action: 'result', id });
+    expect(res.status).toBe('replied');
+    expect(res.messages.map((m) => [m.direction, m.text])).toEqual([
+      ['out', 'Question'],
+      ['in', 'Late answer'],
+    ]);
+    expect(triggers.length).toBe(0);
+  });
+
+  it('stops collecting a timed-out request once the window has passed', () => {
+    const { id } = post({ token: TOKEN, action: 'ask', prompt: 'Question' });
+    vi.setSystemTime(new Date('2026-11-25T00:11:00Z'));
+    Code.collectReplies();
+    expect(get({ token: TOKEN, action: 'result', id }).status).toBe('timeout');
+    const replyChecks = () => bridgeCalls.filter((c) => c.action === 'bridge_replies').length;
+    const checksAtTimeout = replyChecks();
+
+    bridgeReplies = [bridgeReply({ id: 'reply-too-late', message: 'Too late' })];
+    vi.setSystemTime(new Date('2026-11-26T01:00:00Z'));
+    Code.collectReplies();
+
+    const res = get({ token: TOKEN, action: 'result', id });
+    expect(res.status).toBe('timeout');
+    expect(res.messages.map((m) => m.direction)).toEqual(['out']);
+    // outside the window the bridge is not even asked again
+    expect(replyChecks()).toBe(checksAtTimeout);
     expect(triggers.length).toBe(0);
   });
 });
