@@ -680,6 +680,64 @@ describe('web sessions (Google sign-in exchange)', () => {
     expect(post({ action: 'exchange_session', idToken: 'bad' }).ok).toBe(false);
   });
 
+  it('issues a share link only to a live session and exchanges it for a normal session', () => {
+    expect(post({ action: 'issueShareLink' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    expect(post({ token: TOKEN, action: 'issueShareLink' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    expect(props.SHARE_TOKEN_HASH).toBeUndefined();
+
+    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const issued = post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
+    expect(issued.ok).toBe(true);
+    expect(typeof issued.shareToken).toBe('string');
+    expect(issued.expiresAt).toBe('2026-12-25T00:00:00.000Z');
+    // only the hash and expiry are stored, never the raw token
+    expect(props.SHARE_TOKEN_HASH).toBe(Code.sha256Hex(issued.shareToken));
+    expect(props.SHARE_TOKEN_HASH).not.toContain(issued.shareToken);
+    expect(props.SHARE_TOKEN_EXPIRES).toBe(issued.expiresAt);
+
+    const res = post({ action: 'shareLogin', shareToken: issued.shareToken });
+    expect(res.ok).toBe(true);
+    expect(typeof res.sessionToken).toBe('string');
+    expect(res.expiresAt).toBe('2026-12-25T00:00:00.000Z');
+    expect(get({ sessionToken: res.sessionToken, action: 'list' }).ok).toBe(true);
+    const rows = sheets.sessions.rows;
+    expect(rows.length).toBe(3); // header + Google session + share session
+    expect(rows[2][0]).toBe(Code.sha256Hex(res.sessionToken));
+  });
+
+  it('rejects shareLogin for a wrong token and before any link is issued', () => {
+    expect(post({ action: 'shareLogin', shareToken: 'dummy-share-token' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    // a manually set SHARE_TOKEN property no longer opens anything
+    props.SHARE_TOKEN = 'dummy-share-token';
+    expect(post({ action: 'shareLogin', shareToken: 'dummy-share-token' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    expect(sheets.sessions).toBeUndefined();
+
+    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
+    const sessionRows = sheets.sessions.rows.length;
+    expect(post({ action: 'shareLogin', shareToken: 'wrong-share-token' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    expect(sheets.sessions.rows.length).toBe(sessionRows);
+  });
+
+  it('invalidates the previous share link on reissue and rejects it after expiry', () => {
+    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const first = post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
+    const second = post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
+    expect(second.shareToken).not.toBe(first.shareToken);
+    expect(post({ action: 'shareLogin', shareToken: first.shareToken }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    expect(post({ action: 'shareLogin', shareToken: second.shareToken }).ok).toBe(true);
+
+    vi.setSystemTime(new Date(Date.now() + 31 * 24 * 60 * 60 * 1000));
+    expect(post({ action: 'shareLogin', shareToken: second.shareToken }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+  });
+
   it('rejects an unknown or expired session', () => {
     expect(post({ sessionToken: 'no-such-session', action: 'ask', prompt: 'hi' }).ok).toBe(false);
     const res = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
