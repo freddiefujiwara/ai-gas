@@ -680,6 +680,40 @@ describe('web sessions (Google sign-in exchange)', () => {
     expect(post({ action: 'exchange_session', idToken: 'bad' }).ok).toBe(false);
   });
 
+  it('exchanges the share token for a normal session that opens the API', () => {
+    props.SHARE_TOKEN = 'dummy-share-token';
+    const res = post({ action: 'shareLogin', shareToken: 'dummy-share-token' });
+    expect(res.ok).toBe(true);
+    expect(typeof res.sessionToken).toBe('string');
+    expect(res.expiresAt).toBe('2026-12-25T00:00:00.000Z');
+    expect(get({ sessionToken: res.sessionToken, action: 'list' }).ok).toBe(true);
+    const rows = sheets.sessions.rows;
+    expect(rows.length).toBe(2); // header + one session
+    expect(rows[1][0]).toBe(Code.sha256Hex(res.sessionToken));
+  });
+
+  it('rejects shareLogin for a wrong token and while SHARE_TOKEN is unset', () => {
+    props.SHARE_TOKEN = 'dummy-share-token';
+    expect(post({ action: 'shareLogin', shareToken: 'wrong-share-token' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    delete props.SHARE_TOKEN;
+    expect(post({ action: 'shareLogin', shareToken: 'dummy-share-token' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    expect(sheets.sessions).toBeUndefined();
+  });
+
+  it('rejects shareLogin after SHARE_TOKEN_EXPIRES and accepts it before then', () => {
+    props.SHARE_TOKEN = 'dummy-share-token';
+    props.SHARE_TOKEN_EXPIRES = '2026-11-24T23:59:59Z';
+    expect(post({ action: 'shareLogin', shareToken: 'dummy-share-token' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    props.SHARE_TOKEN_EXPIRES = 'not-a-date';
+    expect(post({ action: 'shareLogin', shareToken: 'dummy-share-token' }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+    props.SHARE_TOKEN_EXPIRES = '2026-11-26T00:00:00Z';
+    expect(post({ action: 'shareLogin', shareToken: 'dummy-share-token' }).ok).toBe(true);
+  });
+
   it('rejects an unknown or expired session', () => {
     expect(post({ sessionToken: 'no-such-session', action: 'ask', prompt: 'hi' }).ok).toBe(false);
     const res = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
