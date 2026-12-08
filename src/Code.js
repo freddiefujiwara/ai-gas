@@ -1188,8 +1188,11 @@ function collectInstinctReplies(request, seen, messageRows) {
       channel, ts: rootTs, limit: '100',
     });
   }
+  // The backfill lookup reuses the caller's shared sheet snapshot
+  // when there is one, so collecting many requests in one pass does
+  // not re-read the messages sheet once per request.
   const storedByTs = {};
-  readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS))
+  (messageRows || loadMessageRows())
     .filter((m) => m.id === request.id && m.direction === 'in' && m.msg_id)
     .forEach((m) => { storedByTs[String(m.msg_id)] = m; });
   let gotReply = false;
