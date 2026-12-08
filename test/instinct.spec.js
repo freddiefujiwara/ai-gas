@@ -96,11 +96,33 @@ beforeEach(() => {
         getResponseCode: () => 200,
         getContentText: () => JSON.stringify(obj),
       });
-      if (url === 'https://slack.com/api/chat.postMessage') {
+      if (url === 'https://mcp.slack.com/mcp') {
+        // Slack's official MCP server: JSON-RPC tools/call for
+        // slack_send_message, answered with a JSON text content
+        // item carrying message_link and message_context.
+        const rpc = JSON.parse(options.payload);
+        expect(rpc.method).toBe('tools/call');
+        expect(rpc.params.name).toBe('slack_send_message');
+        const args = rpc.params.arguments;
         const ts = `170000000${++tsCounter}.000001`;
-        slackPosts.push({ ...options.payload, ts });
-        threadMessages.push({ ts, user: 'UOWNER', text: options.payload.text });
-        return reply({ ok: true, ts });
+        slackPosts.push({
+          channel: args.channel_id, text: args.message,
+          thread_ts: args.thread_ts, ts,
+        });
+        threadMessages.push({ ts, user: 'UOWNER', text: args.message });
+        return reply({
+          jsonrpc: '2.0',
+          id: rpc.id,
+          result: {
+            content: [{
+              type: 'text',
+              text: JSON.stringify({
+                message_link: `https://example.invalid/archives/${args.channel_id}/p${ts.replace('.', '')}`,
+                message_context: { message_ts: ts, channel_id: args.channel_id },
+              }),
+            }],
+          },
+        });
       }
       if (url === 'https://slack.com/api/conversations.replies') {
         return reply({ ok: true, messages: threadMessages });
@@ -207,5 +229,64 @@ describe('instinct conversations through the ask/answer API', () => {
     expect(translates.requests[0].kind).toBe('translate');
     expect(translates.requests[0].engine).toBe('instinct');
     expect(get({ token: TOKEN, action: 'result', id: res.id }).kind).toBe('translate');
+  });
+
+  it('fails clearly when the MCP server returns a JSON-RPC error', () => {
+    global.UrlFetchApp.fetch = vi.fn(() => ({
+      getResponseCode: () => 400,
+      getContentText: () => JSON.stringify({
+        jsonrpc: '2.0', id: null,
+        error: { code: -32600, message: 'App is not enabled for Slack MCP server access' },
+      }),
+    }));
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('Slack MCP request failed');
+    expect(slackPosts).toHaveLength(0);
+  });
+
+  it('reads the ts from a server-sent-events MCP response', () => {
+    global.UrlFetchApp.fetch = vi.fn((url) => {
+      if (url === 'https://slack.com/api/conversations.replies') {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: true, messages: threadMessages }),
+        };
+      }
+      if (url !== 'https://mcp.slack.com/mcp') throw new Error('unexpected fetch: ' + url);
+      const ts = '1700000009.000001';
+      threadMessages.push({ ts, user: 'UOWNER', text: 'please check' });
+      const body = 'event: message\ndata: ' + JSON.stringify({
+        jsonrpc: '2.0', id: 1,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              message_link: 'https://example.invalid/archives/DUMMYDM/p1700000009000001',
+              message_context: { message_ts: ts, channel_id: 'DUMMYDM' },
+            }),
+          }],
+        },
+      }) + '\n\n';
+      return { getResponseCode: () => 200, getContentText: () => body };
+    });
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    expect(res.ok).toBe(true);
+    threadMessages.push({ ts: '1700000010.000002', user: 'UINSTINCT', text: 'the answer' });
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.messages.map((m) => [m.direction, m.text])).toEqual([
+      ['out', 'please check'],
+      ['in', 'the answer'],
+    ]);
+  });
+
+  it('falls back to the ts embedded in the message link', () => {
+    expect(Code.slackMcpMessageTs({
+      content: [{
+        type: 'text',
+        text: 'sent: https://example.invalid/archives/DUMMYDM/p1700000009000001',
+      }],
+    })).toBe('1700000009.000001');
+    expect(Code.slackMcpMessageTs({ content: [] })).toBe('');
   });
 });
