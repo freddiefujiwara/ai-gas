@@ -16,14 +16,21 @@ function makeSheet(name) {
   return {
     name,
     rows: [],
-    appendRow(row) { this.rows.push([...row]); },
+    appendRow(row) {
+      // Sheets stores a numeric-looking string as a float and
+      // reads back a truncated value; mirror that here.
+      this.rows.push(row.map((v) => (
+        typeof v === 'string' && /^\d+\.\d+$/.test(v) ? parseFloat(v) : v
+      )));
+    },
+    getLastRow() { return this.rows.length; },
     getDataRange() {
       const self = this;
       return { getValues: () => self.rows.map((r) => [...r]) };
     },
     getRange(row, col) {
       const self = this;
-      return { setValue: (v) => { self.rows[row - 1][col - 1] = v; } };
+      return { setValue: (v) => { self.rows[row - 1][col - 1] = v; }, setNumberFormat: () => {} };
     },
     deleteRow(row) { this.rows.splice(row - 1, 1); },
   };
@@ -125,6 +132,13 @@ beforeEach(() => {
         });
       }
       if (url === 'https://slack.com/api/conversations.replies') {
+        const ts = options.payload && options.payload.ts;
+        if (!threadMessages.some((m) => m.ts === ts)) {
+          return reply({ ok: false, error: 'thread_not_found' });
+        }
+        return reply({ ok: true, messages: threadMessages });
+      }
+      if (url === 'https://slack.com/api/conversations.history') {
         return reply({ ok: true, messages: threadMessages });
       }
       throw new Error('unexpected fetch: ' + url);
@@ -278,6 +292,29 @@ describe('instinct conversations through the ask/answer API', () => {
       ['out', 'please check'],
       ['in', 'the answer'],
     ]);
+  });
+
+  it('stores the Slack ts as text so Sheets cannot truncate it', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    const outRow = sheets.messages.rows.find((r) => r[0] === res.id && r[2] === 'out');
+    expect(outRow[5]).toBe(slackPosts[0].ts);
+    expect(typeof outRow[5]).toBe('string');
+  });
+
+  it('recovers a root ts stored as a truncated float', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    const outRow = sheets.messages.rows.find((r) => r[0] === res.id && r[2] === 'out');
+    // Simulate a row written before msg_id was stored as text:
+    // Sheets kept only 15 significant digits of the ts.
+    outRow[5] = Number(slackPosts[0].ts.replace('.', '').slice(0, 15)) / 100000;
+    threadMessages.push({ ts: '1700000010.000002', user: 'UINSTINCT', text: 'the answer' });
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.status).toBe('replied');
+    expect(detail.messages.map((m) => [m.direction, m.text])).toEqual([
+      ['out', 'please check'],
+      ['in', 'the answer'],
+    ]);
+    expect(outRow[5]).toBe(slackPosts[0].ts);
   });
 
   it('falls back to the ts embedded in the message link', () => {

@@ -23,13 +23,14 @@ function makeSheet(name) {
     name,
     rows: [],
     appendRow(row) { this.rows.push([...row]); },
+    getLastRow() { return this.rows.length; },
     getDataRange() {
       const self = this;
       return { getValues: () => self.rows.map((r) => [...r]) };
     },
     getRange(row, col) {
       const self = this;
-      return { setValue: (v) => { self.rows[row - 1][col - 1] = v; } };
+      return { setValue: (v) => { self.rows[row - 1][col - 1] = v; }, setNumberFormat: () => {} };
     },
     deleteRow(row) { this.rows.splice(row - 1, 1); },
   };
