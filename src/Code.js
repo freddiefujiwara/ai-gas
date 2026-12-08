@@ -35,6 +35,11 @@
  *
  *   POST {token, action:"ask", prompt}
  *     -> {"ok":true,"id":"<uuid>","status":"pending"}
+ *   POST {token, action:"ask", prompt, engine:"instinct"}
+ *     -> {"ok":true,"id":"<uuid>","status":"pending","engine":"instinct"}
+ *     Posted to the instinct agent's Slack DM; its thread replies
+ *     are collected like Muse's mail replies. Chat only (no
+ *     translate kind).
  *   POST {token, action:"ask", prompt, engine:"groq"}
  *     -> {"ok":true,"id":"<uuid>","status":"replied","engine":"groq"}
  *     Answered by Groq on the spot; no mail is sent. An optional
@@ -160,6 +165,11 @@
  *                  so existing callers only change their URL)
  *   GROQ_API_KEY   the owner's Groq API key (set manually)
  *   GROQ_MODEL     optional Groq model override
+ *   SLACK_USER_TOKEN Slack user token (chat:write, im:history,
+ *                  im:read) for the instinct engine; set manually,
+ *                  never in code
+ *   SLACK_INSTINCT_CHANNEL_ID the instinct agent's Slack DM
+ *                  channel id; set manually, never in code
  *
  * Run setup() once from the editor: it creates the spreadsheet and the
  * sheets, generates API_TOKEN and logs what to copy where.
@@ -179,6 +189,11 @@ const RSS_LIMIT = 20;
 const RSS_DESCRIPTION_LENGTH = 600;
 const FRONT_URL = 'https://freddiefujiwara.com/ai/';
 const POLL_HANDLER = 'collectReplies';
+// instinct often posts a short acknowledgement before the real
+// answer, so a replied instinct request keeps being collected for
+// this long after its last activity; result also collects on read.
+const INSTINCT_COLLECT_MINUTES = 15;
+const SLACK_API_BASE = 'https://slack.com/api/';
 const REQUESTS_SHEET = 'requests';
 const MESSAGES_SHEET = 'messages';
 const SESSIONS_SHEET = 'sessions';
@@ -489,7 +504,9 @@ function getSheet(name, headers) {
 // Requests created before the engine column existed (and every
 // Muse request) read back with an empty engine; they are Muse.
 function engineOf(request) {
-  return request && request.engine === 'groq' ? 'groq' : 'muse';
+  if (request && request.engine === 'groq') return 'groq';
+  if (request && request.engine === 'instinct') return 'instinct';
+  return 'muse';
 }
 
 // Requests created before the app column existed read back with
@@ -726,11 +743,19 @@ function hasPendingRequests() {
 // as long as its last outgoing message is inside the window.
 function isCollectableRequest(request, now) {
   if (request.status === 'pending') return true;
-  if (request.status !== 'timeout') return false;
   const last = request.last_activity_at instanceof Date
     ? request.last_activity_at
     : new Date(request.last_activity_at);
-  return now.getTime() - last.getTime() <= TIMEOUT_COLLECT_HOURS * 60 * 60 * 1000;
+  const ageMs = now.getTime() - last.getTime();
+  if (request.status === 'timeout') {
+    return ageMs <= TIMEOUT_COLLECT_HOURS * 60 * 60 * 1000;
+  }
+  // instinct may post an acknowledgement first and the answer
+  // minutes later, so replied is not the end of collection.
+  if (request.status === 'replied' && engineOf(request) === 'instinct') {
+    return ageMs <= INSTINCT_COLLECT_MINUTES * 60 * 1000;
+  }
+  return false;
 }
 
 function hasCollectableRequests() {
@@ -741,19 +766,165 @@ function hasCollectableRequests() {
 
 // ---------------------------------------------------------------- actions
 
-function doAsk(prompt, engine, model, kind) {
-  const text = String(prompt || '').trim();
-  if (!text) throw new Error('prompt is empty');
-  if (engine === 'groq') return doGroqAsk(text, model, kind);
-  if (text.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
 
-  const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
+// ------------------------------------------------------------- instinct
+
+// The instinct engine talks to the instinct agent over Slack: the
+// request is posted to its DM with the owner's user token, and the
+// agent's thread replies are collected as assistant messages. The
+// Slack thread ts is kept in the outgoing message's msg_id cell,
+// so no schema change is needed. Both the token and the DM channel
+// id live in script properties, never in code.
+function slackConfig() {
+  const token = getProp('SLACK_USER_TOKEN');
+  if (!token) throw new Error('SLACK_USER_TOKEN is not set');
+  const channel = getProp('SLACK_INSTINCT_CHANNEL_ID');
+  if (!channel) throw new Error('SLACK_INSTINCT_CHANNEL_ID is not set');
+  return { token, channel };
+}
+
+function slackCall(method, params) {
+  const { token } = slackConfig();
+  let result;
+  try {
+    const response = UrlFetchApp.fetch(SLACK_API_BASE + method, {
+      method: 'post',
+      contentType: 'application/x-www-form-urlencoded',
+      headers: { Authorization: 'Bearer ' + token },
+      payload: params,
+      muteHttpExceptions: true,
+    });
+    if (response.getResponseCode() !== 200) throw new Error();
+    result = JSON.parse(response.getContentText());
+  } catch {
+    // Do not show the token or the remote response in the logs.
+    throw new Error('Slack request failed');
+  }
+  if (!result || result.ok !== true) {
+    const code = result && typeof result.error === 'string' ? result.error : 'unknown';
+    throw new Error('Slack request failed: ' + code);
+  }
+  return result;
+}
+
+function postToInstinct(text, threadTs) {
+  const { channel } = slackConfig();
+  const params = { channel, text };
+  if (threadTs) params.thread_ts = threadTs;
+  const result = slackCall('chat.postMessage', params);
+  if (typeof result.ts !== 'string' || !result.ts) {
+    throw new Error('Slack request failed: no ts');
+  }
+  return result.ts;
+}
+
+// The Slack ts values of this conversation's outgoing messages:
+// the first is the thread root instinct replies in, the rest are
+// follow-ups posted into the same thread. Collection skips all of
+// them, so the owner's own posts never come back as replies.
+function instinctOutTs(id) {
+  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
+  return readRows(sheet)
+    .filter((m) => m.id === id && m.direction === 'out' && m.msg_id)
+    .map((m) => String(m.msg_id));
+}
+
+// Collects instinct's thread replies for one request. Returns true
+// when at least one new reply was stored.
+function collectInstinctReplies(request, seen) {
+  const outTs = instinctOutTs(request.id);
+  if (outTs.length === 0) return false;
+  const { channel } = slackConfig();
+  const result = slackCall('conversations.replies', {
+    channel, ts: outTs[0], limit: '100',
+  });
+  let gotReply = false;
+  (Array.isArray(result.messages) ? result.messages : []).forEach((m) => {
+    if (!m || typeof m.ts !== 'string') return;
+    if (outTs.indexOf(m.ts) >= 0 || seen.has(m.ts)) return;
+    if (m.subtype) return;
+    const text = String(m.text || '');
+    if (!text.trim()) return;
+    seen.add(m.ts);
+    appendMessage(
+      request.id, Number(request.round || 1), 'in', text,
+      new Date(Number(m.ts) * 1000), m.ts, [],
+    );
+    gotReply = true;
+  });
+  return gotReply;
+}
+
+// Best-effort collection when an instinct conversation is read, so
+// opening it shows the latest thread replies even after the
+// polling window has closed. Failures (Slack not configured yet,
+// network) leave the stored state untouched.
+function collectInstinctOnRead(id) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) return;
+  try {
+    const { sheet, request } = findRequest(id);
+    if (!request || engineOf(request) !== 'instinct') return;
+    const seen = collectedMsgIds(id);
+    if (collectInstinctReplies(request, seen)) {
+      updateRequest(sheet, request, {
+        status: 'replied', last_activity_at: new Date().toISOString(),
+      });
+      syncPollingTrigger(true);
+    }
+  } catch (err) {
+    // read stays available with whatever is already stored
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function checkDailyAskLimit(sheet) {
   const today = Utilities.formatDate(new Date(), TIME_ZONE, 'yyyy-MM-dd');
   const todaysCount = readRows(sheet).filter((r) => {
     const created = r.created_at instanceof Date ? r.created_at : new Date(r.created_at);
     return Utilities.formatDate(created, TIME_ZONE, 'yyyy-MM-dd') === today;
   }).length;
   if (todaysCount >= DAILY_ASK_LIMIT) throw new Error('daily ask limit reached');
+}
+
+function doInstinctAsk(text, kind) {
+  if (normalizeKind(kind) === TRANSLATE_KIND) {
+    throw new Error('instinct does not support translate');
+  }
+  if (text.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
+  const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
+  checkDailyAskLimit(sheet);
+  const ts = postToInstinct(text, '');
+  const now = new Date();
+  const id = Utilities.getUuid();
+  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'instinct', DEFAULT_APP, DEFAULT_KIND]);
+  appendMessage(id, 1, 'out', text, now, ts);
+  syncPollingTrigger(true);
+  return { ok: true, id, status: 'pending', round: 1, engine: 'instinct' };
+}
+
+function doInstinctAnswer(sheet, request, body) {
+  if (body.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
+  const outTs = instinctOutTs(request.id);
+  const ts = postToInstinct(body, outTs.length ? outTs[0] : '');
+  const now = new Date();
+  const round = Number(request.round || 1) + 1;
+  updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
+  appendMessage(request.id, round, 'out', body, now, ts);
+  syncPollingTrigger(true);
+  return { ok: true, id: request.id, status: 'pending', round, engine: 'instinct' };
+}
+
+function doAsk(prompt, engine, model, kind) {
+  const text = String(prompt || '').trim();
+  if (!text) throw new Error('prompt is empty');
+  if (engine === 'groq') return doGroqAsk(text, model, kind);
+  if (engine === 'instinct') return doInstinctAsk(text, kind);
+  if (text.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
+
+  const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
+  checkDailyAskLimit(sheet);
 
   const now = new Date();
   const id = Utilities.getUuid();
@@ -881,6 +1052,7 @@ function doAnswer(id, text, model) {
   const { sheet, request } = findRequest(id);
   if (!request) throw new Error('request not found');
   if (engineOf(request) === 'groq') return doGroqAnswer(sheet, request, body, model);
+  if (engineOf(request) === 'instinct') return doInstinctAnswer(sheet, request, body);
   if (body.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const round = Number(request.round || 1) + 1;
   // The bridge replies to Muse's newest message when one exists
@@ -902,6 +1074,7 @@ function doAnswer(id, text, model) {
 }
 
 function doResult(id, app) {
+  collectInstinctOnRead(id);
   const { request } = findRequest(id);
   if (!request) throw new Error('request not found');
   // A conversation is only visible to its own app; without an app
@@ -1086,9 +1259,9 @@ function doRss() {
   const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   const rows = readRows(sheet);
   const names = rssNameById();
-  const groqIds = new Set(
+  const nonClaudeIds = new Set(
     readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS))
-      .filter((r) => engineOf(r) === 'groq')
+      .filter((r) => engineOf(r) !== 'muse')
       .map((r) => r.id),
   );
   const firstOutById = new Map();
@@ -1096,7 +1269,7 @@ function doRss() {
     if (m.direction === 'out' && !firstOutById.has(m.id)) firstOutById.set(m.id, String(m.text || ''));
   });
   const items = rows
-    .filter((m) => m.direction === 'in' && !groqIds.has(m.id))
+    .filter((m) => m.direction === 'in' && !nonClaudeIds.has(m.id))
     .map((m) => {
       const at = m.at instanceof Date ? m.at : new Date(m.at);
       const name = names.get(m.id) || previewOf(firstOutById.get(m.id) || '');
@@ -1131,6 +1304,9 @@ export function collectReplies() {
       if (!isCollectableRequest(request, now)) return;
       const seen = collectedMsgIds(request.id);
       let gotReply = false;
+      if (engineOf(request) === 'instinct') {
+        gotReply = collectInstinctReplies(request, seen);
+      } else {
       const result = gmailBridgeCall('bridge_replies', {
         id: request.id, round: Number(request.round || 1), museEmail: getMuseEmail(), seen: [...seen],
       });
@@ -1144,6 +1320,7 @@ export function collectReplies() {
         appendMessage(request.id, Number(request.round || 1), 'in', String(reply.message || ''), new Date(reply.receivedAt), reply.id, attachments);
         gotReply = true;
       });
+      }
       let status = request.status;
       if (gotReply) {
         updateRequest(sheet, request, { status: 'replied', last_activity_at: now.toISOString() });
@@ -1462,4 +1639,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };

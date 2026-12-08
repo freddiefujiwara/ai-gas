@@ -25,6 +25,7 @@ unset, every call is refused.
 | --- | --- | --- |
 | POST | `{token, action:"ask", prompt}` | `{ok, id, status:"pending"}` |
 | POST | `{token, action:"ask", prompt, engine:"groq"}` | `{ok, id, status:"replied", engine:"groq"}` — answered by Groq on the spot, no mail |
+| POST | `{token, action:"ask", prompt, engine:"instinct"}` | `{ok, id, status:"pending", engine:"instinct"}` — posted to the instinct agent's Slack DM; thread replies are collected like mail replies (chat only) |
 | POST | `{token, action:"answer", id, text}` | `{ok, id, status, round}` (Groq conversations resend their stored history) |
 | POST | `{token, action:"rename", id, title}` | `{ok, id, title}` (max 100 chars; empty clears the name) |
 | POST | `{token, action:"delete", id}` | `{ok, id}` (removes the sheet rows and trashes the conversation's attachment files; the mail thread itself is not deleted) |
@@ -67,7 +68,9 @@ at 20,000 characters.
 Run `setup()` once from the editor: it generates `API_TOKEN` and
 `RSS_TOKEN` and creates the spreadsheet (unless `SPREADSHEET_ID` is
 already set). Set the remaining properties by hand: `ALLOWED_EMAIL`,
-`GOOGLE_CLIENT_ID`, `GROQ_TOKEN`, `GROQ_API_KEY`, and `MUSE_EMAIL`
+`GOOGLE_CLIENT_ID`, `GROQ_TOKEN`, `GROQ_API_KEY`, `MUSE_EMAIL`,
+`SLACK_USER_TOKEN` and `SLACK_INSTINCT_CHANNEL_ID` (the instinct
+engine's Slack user token and DM channel id)
 (Muse's mailbox address, required), and optionally `GROQ_MODEL`.
 Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in
