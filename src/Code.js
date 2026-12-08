@@ -716,6 +716,52 @@ function saveTransferredAttachments(list) {
   return saved;
 }
 
+// Imports image files attached to an instinct Slack reply into
+// the same Drive folder. Slack file URLs (url_private) need the
+// user token, so the bytes are fetched here with it and re-hosted
+// as anyone-with-link Drive files like the other attachments;
+// neither the token nor the private Slack URL reaches the front
+// end. Only files.slack.com URLs are fetched. Failures are
+// swallowed per file, as with saveTransferredAttachments.
+function saveSlackImageAttachments(files) {
+  const saved = [];
+  let folder = null;
+  const token = getProp('SLACK_USER_TOKEN');
+  if (!token) return saved;
+  (files || []).forEach((file) => {
+    if (saved.length >= MAX_ATTACHMENTS_PER_MESSAGE) return;
+    try {
+      if (!file) return;
+      const type = String(file.mimetype || '');
+      if (type.indexOf('image/') !== 0) return;
+      if (Number(file.size || 0) > MAX_ATTACHMENT_BYTES) return;
+      const url = String(file.url_private || '');
+      if (!/^https:\/\/files\.slack\.com\//.test(url)) return;
+      const response = UrlFetchApp.fetch(url, {
+        headers: { Authorization: 'Bearer ' + token },
+        muteHttpExceptions: true,
+      });
+      if (response.getResponseCode() !== 200) return;
+      const blob = response.getBlob();
+      if (blob.getBytes().length > MAX_ATTACHMENT_BYTES) return;
+      const name = String(file.name || 'image');
+      blob.setName(name);
+      blob.setContentType(type);
+      if (!folder) folder = getAttachmentsFolder();
+      const driveFile = folder.createFile(blob);
+      driveFile.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      saved.push({
+        name,
+        url: 'https://lh3.googleusercontent.com/d/' + driveFile.getId(),
+        fileId: driveFile.getId(),
+      });
+    } catch (err) {
+      // skip this file, keep the rest and the reply itself
+    }
+  });
+  return saved;
+}
+
 // Trashes the Drive files behind a list of parsed attachments.
 // Missing files (already trashed or deleted by hand) are fine.
 function trashAttachmentFiles(attachments) {
@@ -971,17 +1017,37 @@ function collectInstinctReplies(request, seen) {
       channel, ts: rootTs, limit: '100',
     });
   }
+  const storedByTs = {};
+  readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS))
+    .filter((m) => m.id === request.id && m.direction === 'in' && m.msg_id)
+    .forEach((m) => { storedByTs[String(m.msg_id)] = m; });
   let gotReply = false;
   (Array.isArray(result.messages) ? result.messages : []).forEach((m) => {
     if (!m || typeof m.ts !== 'string') return;
-    if (outTs.indexOf(m.ts) >= 0 || seen.has(m.ts)) return;
-    if (m.subtype) return;
+    if (outTs.indexOf(m.ts) >= 0) return;
+    if (m.subtype && m.subtype !== 'file_share') return;
+    const files = Array.isArray(m.files) ? m.files : [];
+    if (seen.has(m.ts)) {
+      // Replies collected before Slack images were imported have
+      // no attachments stored; backfill them on a later collect.
+      const stored = storedByTs[m.ts];
+      if (stored && files.length && parseAttachments(stored.attachments).length === 0) {
+        const attachments = saveSlackImageAttachments(files);
+        if (attachments.length) {
+          getSheet(MESSAGES_SHEET, MESSAGES_HEADERS)
+            .getRange(stored._row, MESSAGES_HEADERS.indexOf('attachments') + 1)
+            .setValue(JSON.stringify(attachments));
+          gotReply = true;
+        }
+      }
+      return;
+    }
     const text = String(m.text || '');
-    if (!text.trim()) return;
+    if (!text.trim() && files.length === 0) return;
     seen.add(m.ts);
     appendMessage(
       request.id, Number(request.round || 1), 'in', text,
-      new Date(Number(m.ts) * 1000), m.ts, [],
+      new Date(Number(m.ts) * 1000), m.ts, saveSlackImageAttachments(files),
     );
     gotReply = true;
   });
@@ -1769,4 +1835,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
