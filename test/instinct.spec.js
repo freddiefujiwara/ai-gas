@@ -11,6 +11,8 @@ let uuidCounter;
 let slackPosts;
 let threadMessages;
 let tsCounter;
+let driveFiles;
+let slackFileFetches;
 
 function makeSheet(name) {
   return {
@@ -49,6 +51,8 @@ beforeEach(() => {
   slackPosts = [];
   threadMessages = [];
   tsCounter = 0;
+  driveFiles = [];
+  slackFileFetches = [];
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-08T10:00:00Z'));
 
@@ -97,6 +101,27 @@ beforeEach(() => {
   global.CacheService = {
     getScriptCache: () => ({ get: () => null, put: vi.fn() }),
   };
+  global.DriveApp = {
+    Access: { ANYONE_WITH_LINK: 'ANYONE_WITH_LINK' },
+    Permission: { VIEW: 'VIEW' },
+    getFoldersByName: () => ({ hasNext: () => false }),
+    createFolder: () => ({
+      getFoldersByName: () => ({ hasNext: () => false }),
+      createFolder: () => ({
+        createFile: (blob) => {
+          const file = {
+            id: `drive-${driveFiles.length + 1}`,
+            name: blob.name,
+            getId() { return this.id; },
+            getName() { return this.name; },
+            setSharing: vi.fn(),
+          };
+          driveFiles.push(file);
+          return file;
+        },
+      }),
+    }),
+  };
   global.UrlFetchApp = {
     fetch: vi.fn((url, options) => {
       const reply = (obj) => ({
@@ -137,6 +162,18 @@ beforeEach(() => {
           return reply({ ok: false, error: 'thread_not_found' });
         }
         return reply({ ok: true, messages: threadMessages });
+      }
+      if (url.startsWith('https://files.slack.com/')) {
+        slackFileFetches.push({ url, headers: options.headers });
+        return {
+          getResponseCode: () => 200,
+          getBlob: () => ({
+            name: '',
+            getBytes: () => [1, 2, 3],
+            setName(n) { this.name = n; },
+            setContentType() {},
+          }),
+        };
       }
       if (url === 'https://slack.com/api/conversations.history') {
         return reply({ ok: true, messages: threadMessages });
@@ -315,6 +352,51 @@ describe('instinct conversations through the ask/answer API', () => {
       ['in', 'the answer'],
     ]);
     expect(outRow[5]).toBe(slackPosts[0].ts);
+  });
+
+  it('imports image files attached to a reply into Drive', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({
+      ts: '1700000010.000002', user: 'UINSTINCT', text: 'done, see the screenshots',
+      files: [
+        { name: 'shot.png', mimetype: 'image/png', size: 1234, url_private: 'https://files.slack.com/files-pri/DUMMY/shot.png' },
+        { name: 'notes.pdf', mimetype: 'application/pdf', size: 1234, url_private: 'https://files.slack.com/files-pri/DUMMY/notes.pdf' },
+        { name: 'evil.png', mimetype: 'image/png', size: 1234, url_private: 'https://example.invalid/evil.png' },
+      ],
+    });
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    const reply = detail.messages.find((m) => m.direction === 'in');
+    expect(reply.attachments).toEqual([{
+      name: 'shot.png',
+      url: 'https://lh3.googleusercontent.com/d/drive-1',
+      fileId: 'drive-1',
+    }]);
+    // The private Slack URL is fetched with the token server-side
+    // only; it never appears in the API result.
+    expect(slackFileFetches).toHaveLength(1);
+    expect(slackFileFetches[0].headers.Authorization).toBe('Bearer dummy-slack-token');
+    expect(JSON.stringify(detail)).not.toContain('files.slack.com');
+    expect(driveFiles[0].setSharing).toHaveBeenCalledWith('ANYONE_WITH_LINK', 'VIEW');
+  });
+
+  it('backfills images for a reply collected before image import existed', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    const reply = { ts: '1700000010.000002', user: 'UINSTINCT', text: 'done' };
+    threadMessages.push(reply);
+    let detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.messages.find((m) => m.direction === 'in').attachments).toEqual([]);
+
+    reply.files = [
+      { name: 'shot.png', mimetype: 'image/png', size: 1234, url_private: 'https://files.slack.com/files-pri/DUMMY/shot.png' },
+    ];
+    detail = get({ token: TOKEN, action: 'result', id: res.id });
+    const replies = detail.messages.filter((m) => m.direction === 'in');
+    expect(replies).toHaveLength(1);
+    expect(replies[0].attachments).toEqual([{
+      name: 'shot.png',
+      url: 'https://lh3.googleusercontent.com/d/drive-1',
+      fileId: 'drive-1',
+    }]);
   });
 
   it('falls back to the ts embedded in the message link', () => {

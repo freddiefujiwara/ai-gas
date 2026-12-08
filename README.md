@@ -46,6 +46,16 @@ Requests and messages are kept in this project's own spreadsheet
 collection runs on a 1-minute time trigger that exists only while a
 request is pending. Image attachments on Muse's replies are
 imported into the Drive folder `API/ai` and served as lh3 URLs.
+Deleting a conversation and the 30-day purge trash its files. An
+orphan sweep (`cleanupOrphanAttachments`, installed by `setup()`
+and the daily purge; also runnable by hand from the editor) runs
+every 6 hours over `API/ai` and trashes image files that no
+message row references once they are 6 hours old, so orphans are
+gone well within 24 hours while a just-created file whose row is
+not recorded yet is never swept. Counts are logged. Production
+and staging share the folder: set `PEER_EXEC_URL` /
+`PEER_API_TOKEN` to the other deployment so its references are
+checked too (a failed peer check aborts the sweep).
 
 ## Groq window API
 
