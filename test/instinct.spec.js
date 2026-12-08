@@ -190,11 +190,22 @@ describe('instinct conversations through the ask/answer API', () => {
     expect(slackPosts).toHaveLength(0);
   });
 
-  it('refuses the translate kind', () => {
+  it('accepts the translate kind and lists it with the translate history', () => {
     const res = post({
       token: TOKEN, action: 'ask', engine: 'instinct', kind: 'translate', prompt: 'translate me',
     });
-    expect(res.ok).toBe(false);
-    expect(slackPosts).toHaveLength(0);
+    expect(res.ok).toBe(true);
+    expect(res.engine).toBe('instinct');
+    expect(slackPosts).toHaveLength(1);
+    expect(slackPosts[0].text).toBe('translate me');
+
+    // Kept out of the default (chat) list, present in kind=translate.
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+    const translates = get({ token: TOKEN, action: 'list', kind: 'translate' });
+    expect(translates.requests).toHaveLength(1);
+    expect(translates.requests[0].id).toBe(res.id);
+    expect(translates.requests[0].kind).toBe('translate');
+    expect(translates.requests[0].engine).toBe('instinct');
+    expect(get({ token: TOKEN, action: 'result', id: res.id }).kind).toBe('translate');
   });
 });

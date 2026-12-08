@@ -38,8 +38,9 @@
  *   POST {token, action:"ask", prompt, engine:"instinct"}
  *     -> {"ok":true,"id":"<uuid>","status":"pending","engine":"instinct"}
  *     Posted to the instinct agent's Slack DM; its thread replies
- *     are collected like Muse's mail replies. Chat only (no
- *     translate kind).
+ *     are collected like Muse's mail replies. The optional "kind"
+ *     field works as for groq below, so the translate panel can
+ *     use instinct too.
  *   POST {token, action:"ask", prompt, engine:"groq"}
  *     -> {"ok":true,"id":"<uuid>","status":"replied","engine":"groq"}
  *     Answered by Groq on the spot; no mail is sent. An optional
@@ -889,16 +890,13 @@ function checkDailyAskLimit(sheet) {
 }
 
 function doInstinctAsk(text, kind) {
-  if (normalizeKind(kind) === TRANSLATE_KIND) {
-    throw new Error('instinct does not support translate');
-  }
   if (text.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   checkDailyAskLimit(sheet);
   const ts = postToInstinct(text, '');
   const now = new Date();
   const id = Utilities.getUuid();
-  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'instinct', DEFAULT_APP, DEFAULT_KIND]);
+  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'instinct', DEFAULT_APP, normalizeKind(kind)]);
   appendMessage(id, 1, 'out', text, now, ts);
   syncPollingTrigger(true);
   return { ok: true, id, status: 'pending', round: 1, engine: 'instinct' };
