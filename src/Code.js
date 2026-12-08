@@ -604,10 +604,16 @@ function readMessages(id) {
     }));
 }
 
-function collectedMsgIds(id) {
-  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
+// Reads the messages sheet once; callers that handle several
+// requests in one invocation pass the rows to the helpers below.
+function loadMessageRows() {
+  return readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS));
+}
+
+function collectedMsgIds(id, messageRows) {
+  const rows = messageRows || loadMessageRows();
   return new Set(
-    readRows(sheet)
+    rows
       .filter((m) => m.id === id && m.direction === 'in' && m.msg_id)
       .map((m) => String(m.msg_id)),
   );
@@ -731,14 +737,28 @@ function trashAttachmentFiles(attachments) {
 
 // ---------------------------------------------------------------- polling
 
+// The trigger lookup is a slow Apps Script call, so a recent
+// successful check is remembered in a script property and a
+// pending request skips the lookup until it expires. Deleting the
+// trigger always clears the memo.
+const POLL_TRIGGER_MEMO_KEY = 'POLL_TRIGGER_VERIFIED_AT';
+const POLL_TRIGGER_MEMO_MS = 10 * 60 * 1000;
+
 function syncPollingTrigger(hasPending) {
+  if (hasPending) {
+    const verifiedAt = Number(getProp(POLL_TRIGGER_MEMO_KEY) || 0);
+    if (verifiedAt && Date.now() - verifiedAt < POLL_TRIGGER_MEMO_MS) return;
+  }
   const triggers = ScriptApp.getProjectTriggers()
     .filter((t) => t.getHandlerFunction() === POLL_HANDLER);
   if (hasPending && triggers.length === 0) {
     ScriptApp.newTrigger(POLL_HANDLER).timeBased().everyMinutes(1).create();
   } else if (!hasPending) {
     triggers.forEach((t) => ScriptApp.deleteTrigger(t));
+    PropertiesService.getScriptProperties().setProperty(POLL_TRIGGER_MEMO_KEY, '');
+    return;
   }
+  PropertiesService.getScriptProperties().setProperty(POLL_TRIGGER_MEMO_KEY, String(Date.now()));
 }
 
 function hasPendingRequests() {
@@ -920,9 +940,9 @@ function postToInstinct(text, threadTs) {
 // the first is the thread root instinct replies in, the rest are
 // follow-ups posted into the same thread. Collection skips all of
 // them, so the owner's own posts never come back as replies.
-function instinctOutTs(id) {
-  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
-  return readRows(sheet)
+function instinctOutTs(id, messageRows) {
+  const rows = messageRows || loadMessageRows();
+  return rows
     .filter((m) => m.id === id && m.direction === 'out' && m.msg_id)
     .map((m) => String(m.msg_id));
 }
@@ -953,8 +973,8 @@ function recoverInstinctRootTs(request, storedTs) {
 
 // Collects instinct's thread replies for one request. Returns true
 // when at least one new reply was stored.
-function collectInstinctReplies(request, seen) {
-  const outTs = instinctOutTs(request.id);
+function collectInstinctReplies(request, seen, messageRows) {
+  const outTs = instinctOutTs(request.id, messageRows);
   if (outTs.length === 0) return false;
   const { channel } = slackConfig();
   let result;
@@ -998,15 +1018,18 @@ function collectInstinctOnRead(id) {
   try {
     const { sheet, request } = findRequest(id);
     if (!request || engineOf(request) !== 'instinct') return;
-    const seen = collectedMsgIds(id);
-    if (collectInstinctReplies(request, seen)) {
+    const messageRows = loadMessageRows();
+    const seen = collectedMsgIds(id, messageRows);
+    if (collectInstinctReplies(request, seen, messageRows)) {
       updateRequest(sheet, request, {
         status: 'replied', last_activity_at: new Date().toISOString(),
       });
       syncPollingTrigger(true);
     }
   } catch (err) {
-    // read stays available with whatever is already stored
+    // read stays available with whatever is already stored; the
+    // error is logged (message only, never tokens or payloads)
+    console.error('collectInstinctOnRead failed: ' + errorMessage(err));
   } finally {
     lock.releaseLock();
   }
@@ -1421,6 +1444,10 @@ function doRss() {
 
 // ---------------------------------------------------------------- collect
 
+function errorMessage(err) {
+  return String(err && err.message ? err.message : err).slice(0, 200);
+}
+
 export function collectReplies() {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return;
@@ -1429,13 +1456,17 @@ export function collectReplies() {
     const requests = readRows(sheet);
     const now = new Date();
     let anyCollectable = false;
+    const messageRows = loadMessageRows();
 
     requests.forEach((request) => {
       if (!isCollectableRequest(request, now)) return;
-      const seen = collectedMsgIds(request.id);
+      // One failing request must not stop the others; it stays
+      // collectable and is retried on the next pass.
+      try {
+      const seen = collectedMsgIds(request.id, messageRows);
       let gotReply = false;
       if (engineOf(request) === 'instinct') {
-        gotReply = collectInstinctReplies(request, seen);
+        gotReply = collectInstinctReplies(request, seen, messageRows);
       } else {
       const result = gmailBridgeCall('bridge_replies', {
         id: request.id, round: Number(request.round || 1), museEmail: getMuseEmail(), seen: [...seen],
@@ -1468,6 +1499,10 @@ export function collectReplies() {
       // request, or a timed-out one inside its window, including
       // one that timed out just now) keeps the polling trigger.
       if (isCollectableRequest({ ...request, status }, now)) anyCollectable = true;
+      } catch (err) {
+        console.error('collectReplies failed for request ' + request.id + ': ' + errorMessage(err));
+        anyCollectable = true;
+      }
     });
 
     purgeOldRows(now);
