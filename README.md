@@ -82,7 +82,8 @@ already set). Set the remaining properties by hand: `ALLOWED_EMAIL`,
 `SLACK_USER_TOKEN` and `SLACK_INSTINCT_CHANNEL_ID` (the instinct
 engine's Slack user token and DM channel id; the Slack app behind
 the token needs MCP server access enabled, as instinct ignores
-chat.postMessage posts)
+chat.postMessage posts, and the user token needs the `files:read`
+scope or reply images cannot be downloaded from Slack)
 (Muse's mailbox address, required), and optionally `GROQ_MODEL`.
 Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in

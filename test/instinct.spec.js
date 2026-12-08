@@ -13,6 +13,7 @@ let threadMessages;
 let tsCounter;
 let driveFiles;
 let slackFileFetches;
+let slackFileResponse;
 
 function makeSheet(name) {
   return {
@@ -53,6 +54,7 @@ beforeEach(() => {
   tsCounter = 0;
   driveFiles = [];
   slackFileFetches = [];
+  slackFileResponse = null;
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-08T10:00:00Z'));
 
@@ -165,6 +167,7 @@ beforeEach(() => {
       }
       if (url.startsWith('https://files.slack.com/')) {
         slackFileFetches.push({ url, headers: options.headers });
+        if (slackFileResponse) return slackFileResponse;
         return {
           getResponseCode: () => 200,
           getBlob: () => ({
@@ -397,6 +400,49 @@ describe('instinct conversations through the ask/answer API', () => {
       url: 'https://lh3.googleusercontent.com/d/drive-1',
       fileId: 'drive-1',
     }]);
+  });
+
+  it('logs a refused image download instead of dropping it silently', () => {
+    // Without the files:read scope Slack refuses url_private
+    // downloads; the reply body must still be collected and the
+    // failure must show up in the log with its HTTP status.
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({
+      ts: '1700000010.000002', user: 'UINSTINCT', text: 'done, see the screenshot',
+      files: [
+        { name: 'shot.png', mimetype: 'image/png', size: 1234, url_private: 'https://files.slack.com/files-pri/DUMMY/shot.png' },
+      ],
+    });
+    slackFileResponse = { getResponseCode: () => 403, getHeaders: () => ({}), getBlob: () => { throw new Error('no blob'); } };
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    const reply = detail.messages.find((m) => m.direction === 'in');
+    expect(reply.text).toBe('done, see the screenshot');
+    expect(reply.attachments).toEqual([]);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('HTTP 403'));
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('files:read'));
+    errSpy.mockRestore();
+  });
+
+  it('does not save a sign-in page answered in place of the image', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({
+      ts: '1700000010.000002', user: 'UINSTINCT', text: 'done, see the screenshot',
+      files: [
+        { name: 'shot.png', mimetype: 'image/png', size: 1234, url_private: 'https://files.slack.com/files-pri/DUMMY/shot.png' },
+      ],
+    });
+    slackFileResponse = {
+      getResponseCode: () => 200,
+      getHeaders: () => ({ 'Content-Type': 'text/html; charset=utf-8' }),
+      getBlob: () => ({ getBytes: () => [60], setName() {}, setContentType() {} }),
+    };
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.messages.find((m) => m.direction === 'in').attachments).toEqual([]);
+    expect(driveFiles).toHaveLength(0);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('text/html'));
+    errSpy.mockRestore();
   });
 
   it('falls back to the ts embedded in the message link', () => {

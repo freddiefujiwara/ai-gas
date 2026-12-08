@@ -178,8 +178,11 @@
  *   GROQ_API_KEY   the owner's Groq API key (set manually)
  *   GROQ_MODEL     optional Groq model override
  *   SLACK_USER_TOKEN Slack user token (chat:write, im:history,
- *                  im:read) for the instinct engine; set manually,
- *                  never in code
+ *                  im:read, files:read) for the instinct engine;
+ *                  set manually, never in code. files:read is
+ *                  required to download reply images from
+ *                  url_private; without it Slack refuses the
+ *                  download and images silently never import
  *   SLACK_INSTINCT_CHANNEL_ID the instinct agent's Slack DM
  *                  channel id; set manually, never in code
  *   PEER_EXEC_URL  optional /exec URL of the other deployment
@@ -756,8 +759,11 @@ function saveTransferredAttachments(list) {
 // user token, so the bytes are fetched here with it and re-hosted
 // as anyone-with-link Drive files like the other attachments;
 // neither the token nor the private Slack URL reaches the front
-// end. Only files.slack.com URLs are fetched. Failures are
-// swallowed per file, as with saveTransferredAttachments.
+// end. Only files.slack.com URLs are fetched. Downloading needs
+// the files:read scope on the user token; without it Slack
+// refuses (or answers with a sign-in page), so failures are
+// logged with the status instead of vanishing silently. A
+// failure still never stops the reply body from being collected.
 function saveSlackImageAttachments(files) {
   const saved = [];
   let folder = null;
@@ -776,7 +782,21 @@ function saveSlackImageAttachments(files) {
         headers: { Authorization: 'Bearer ' + token },
         muteHttpExceptions: true,
       });
-      if (response.getResponseCode() !== 200) return;
+      const code = response.getResponseCode();
+      if (code !== 200) {
+        console.error('saveSlackImageAttachments: download failed with HTTP ' + code
+          + ' for ' + String(file.name || 'image')
+          + ' (the Slack user token needs the files:read scope)');
+        return;
+      }
+      const headers = typeof response.getHeaders === 'function' ? response.getHeaders() : {};
+      const contentType = String(headers['Content-Type'] || headers['content-type'] || '');
+      if (contentType && contentType.indexOf('image/') !== 0) {
+        console.error('saveSlackImageAttachments: expected an image but got '
+          + contentType + ' for ' + String(file.name || 'image')
+          + ' (the Slack user token needs the files:read scope)');
+        return;
+      }
       const blob = response.getBlob();
       if (blob.getBytes().length > MAX_ATTACHMENT_BYTES) return;
       const name = String(file.name || 'image');
@@ -791,7 +811,7 @@ function saveSlackImageAttachments(files) {
         fileId: driveFile.getId(),
       });
     } catch (err) {
-      // skip this file, keep the rest and the reply itself
+      console.error('saveSlackImageAttachments: ' + String(err && err.message || err));
     }
   });
   return saved;
