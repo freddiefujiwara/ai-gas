@@ -566,7 +566,16 @@ function updateRequest(sheet, request, patch) {
 function appendMessage(id, round, direction, text, at, msgId, attachments) {
   const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   const stored = attachments && attachments.length ? JSON.stringify(attachments) : '';
-  sheet.appendRow([id, round, direction, text, at.toISOString(), msgId || '', stored]);
+  sheet.appendRow([id, round, direction, text, at.toISOString(), '', stored]);
+  if (msgId) {
+    // A Slack ts such as 1700000000.000001 has more digits than
+    // Sheets keeps in a number cell: appendRow would store it as
+    // a float and read back a truncated value, so thread lookup
+    // by that ts fails. Write it as plain text instead.
+    const cell = sheet.getRange(sheet.getLastRow(), MESSAGES_HEADERS.indexOf('msg_id') + 1);
+    cell.setNumberFormat('@');
+    cell.setValue(String(msgId));
+  }
 }
 
 // The attachments cell holds a JSON array of {name, url, fileId};
@@ -600,7 +609,7 @@ function collectedMsgIds(id) {
   return new Set(
     readRows(sheet)
       .filter((m) => m.id === id && m.direction === 'in' && m.msg_id)
-      .map((m) => m.msg_id),
+      .map((m) => String(m.msg_id)),
   );
 }
 
@@ -918,15 +927,50 @@ function instinctOutTs(id) {
     .map((m) => String(m.msg_id));
 }
 
+// Rows stored before msg_id was written as text hold the Slack
+// ts as a truncated float, which Slack rejects as
+// thread_not_found. Recover the real root ts from the DM history
+// (same whole-second part, same opening text) and repair the
+// stored cell so later collection and follow-ups work.
+function recoverInstinctRootTs(request, storedTs) {
+  const { channel } = slackConfig();
+  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
+  const outRow = readRows(sheet)
+    .find((m) => m.id === request.id && m.direction === 'out' && m.msg_id);
+  if (!outRow) return '';
+  const history = slackCall('conversations.history', { channel, limit: '100' });
+  const second = String(storedTs).split('.')[0];
+  const found = (Array.isArray(history.messages) ? history.messages : [])
+    .find((m) => m && typeof m.ts === 'string'
+      && m.ts.split('.')[0] === second
+      && String(m.text || '').startsWith(String(outRow.text || '')));
+  if (!found) return '';
+  const cell = sheet.getRange(outRow._row, MESSAGES_HEADERS.indexOf('msg_id') + 1);
+  cell.setNumberFormat('@');
+  cell.setValue(found.ts);
+  return found.ts;
+}
+
 // Collects instinct's thread replies for one request. Returns true
 // when at least one new reply was stored.
 function collectInstinctReplies(request, seen) {
   const outTs = instinctOutTs(request.id);
   if (outTs.length === 0) return false;
   const { channel } = slackConfig();
-  const result = slackCall('conversations.replies', {
-    channel, ts: outTs[0], limit: '100',
-  });
+  let result;
+  try {
+    result = slackCall('conversations.replies', {
+      channel, ts: outTs[0], limit: '100',
+    });
+  } catch (err) {
+    if (!String(err && err.message).includes('thread_not_found')) throw err;
+    const rootTs = recoverInstinctRootTs(request, outTs[0]);
+    if (!rootTs) throw err;
+    outTs[0] = rootTs;
+    result = slackCall('conversations.replies', {
+      channel, ts: rootTs, limit: '100',
+    });
+  }
   let gotReply = false;
   (Array.isArray(result.messages) ? result.messages : []).forEach((m) => {
     if (!m || typeof m.ts !== 'string') return;
