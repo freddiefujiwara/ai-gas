@@ -327,3 +327,77 @@ describe('instinct conversations through the ask/answer API', () => {
     expect(Code.slackMcpMessageTs({ content: [] })).toBe('');
   });
 });
+
+describe('collection resilience and fewer sheet reads', () => {
+  it('keeps collecting other requests when one request fails', () => {
+    const a = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'first' });
+    const b = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'second' });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // the first request's thread root vanishes (and cannot be recovered)
+    const msgSheet = sheets.messages || Object.values(sheets).find((sh) => sh.rows[0] && sh.rows[0].includes('direction'));
+    const firstOut = msgSheet.rows.find((r) => r[0] === a.id && r[2] === 'out');
+    firstOut[5] = '1699999999.000001';
+    threadMessages.push({ ts: '1700000500.000009', user: 'UINSTINCT', text: 'reply to second' });
+    expect(() => Code.collectReplies()).not.toThrow();
+    const detail = get({ token: TOKEN, action: 'result', id: b.id });
+    expect(detail.messages.some((m) => m.direction === 'in')).toBe(true);
+    expect(errSpy).toHaveBeenCalled();
+    const logged = errSpy.mock.calls.map((c) => c.join(' ')).join('\n');
+    expect(logged).not.toContain('dummy-slack-token');
+    errSpy.mockRestore();
+  });
+
+  it('logs a failure on read instead of swallowing it', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    global.UrlFetchApp.fetch.mockImplementation(() => { throw new Error('network down'); });
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.ok).toBe(true);
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('collectInstinctOnRead failed'));
+    errSpy.mockRestore();
+  });
+
+  it('returns stored state when the lock is busy on read', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    global.LockService = { getScriptLock: () => ({ tryLock: () => false, releaseLock: () => {} }) };
+    const calls = global.UrlFetchApp.fetch.mock.calls.length;
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.ok).toBe(true);
+    expect(detail.messages).toHaveLength(1);
+    expect(global.UrlFetchApp.fetch.mock.calls.length).toBe(calls);
+  });
+
+  it('does not read the messages sheet more often as requests grow', () => {
+    const countReads = () => {
+      Code.collectReplies(); // settle: the shared fake thread echoes every post
+      const msgSheet = Object.values(sheets).find((sh) => sh.rows[0] && sh.rows[0].includes('direction'));
+      const spy = vi.spyOn(msgSheet, 'getDataRange');
+      Code.collectReplies();
+      const n = spy.mock.calls.length;
+      spy.mockRestore();
+      return n;
+    };
+    post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'one' });
+    const small = countReads();
+    for (let i = 0; i < 4; i += 1) post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'more ' + i });
+    expect(countReads()).toBe(small);
+  });
+
+  it('looks up the polling trigger only when not recently verified', () => {
+    Code.syncPollingTrigger(true);
+    expect(global.ScriptApp.newTrigger).toHaveBeenCalledTimes(1);
+    global.ScriptApp.getProjectTriggers.mockClear();
+    Code.syncPollingTrigger(true);
+    expect(global.ScriptApp.getProjectTriggers).not.toHaveBeenCalled();
+    // after the memo expires the check runs again
+    vi.setSystemTime(new Date('2026-12-08T10:11:00Z'));
+    Code.syncPollingTrigger(true);
+    expect(global.ScriptApp.getProjectTriggers).toHaveBeenCalledTimes(1);
+    // deleting clears the memo
+    Code.syncPollingTrigger(false);
+    global.ScriptApp.getProjectTriggers.mockClear();
+    Code.syncPollingTrigger(true);
+    expect(global.ScriptApp.getProjectTriggers).toHaveBeenCalledTimes(1);
+  });
+});
+
