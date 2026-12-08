@@ -195,6 +195,7 @@ const POLL_HANDLER = 'collectReplies';
 // this long after its last activity; result also collects on read.
 const INSTINCT_COLLECT_MINUTES = 15;
 const SLACK_API_BASE = 'https://slack.com/api/';
+const SLACK_MCP_URL = 'https://mcp.slack.com/mcp';
 const REQUESTS_SHEET = 'requests';
 const MESSAGES_SHEET = 'messages';
 const SESSIONS_SHEET = 'sessions';
@@ -771,11 +772,15 @@ function hasCollectableRequests() {
 // ------------------------------------------------------------- instinct
 
 // The instinct engine talks to the instinct agent over Slack: the
-// request is posted to its DM with the owner's user token, and the
-// agent's thread replies are collected as assistant messages. The
-// Slack thread ts is kept in the outgoing message's msg_id cell,
-// so no schema change is needed. Both the token and the DM channel
-// id live in script properties, never in code.
+// request is posted to its DM through Slack's official MCP server
+// with the owner's user token, and the agent's thread replies are
+// collected as assistant messages. Sending goes through MCP
+// because a chat.postMessage post carries a bot_id and instinct
+// ignores it; an MCP post carries no bot_id and instinct replies.
+// The Slack thread ts is kept in the outgoing message's msg_id
+// cell, so no schema change is needed. Both the token and the DM
+// channel id live in script properties, never in code. The Slack
+// app behind the token must have MCP server access enabled.
 function slackConfig() {
   const token = getProp('SLACK_USER_TOKEN');
   if (!token) throw new Error('SLACK_USER_TOKEN is not set');
@@ -808,15 +813,98 @@ function slackCall(method, params) {
   return result;
 }
 
-function postToInstinct(text, threadTs) {
-  const { channel } = slackConfig();
-  const params = { channel, text };
-  if (threadTs) params.thread_ts = threadTs;
-  const result = slackCall('chat.postMessage', params);
-  if (typeof result.ts !== 'string' || !result.ts) {
-    throw new Error('Slack request failed: no ts');
+// The MCP endpoint answers JSON-RPC, either as a plain JSON body
+// or as server-sent events with one data: line per message.
+function parseSlackMcpBody(body) {
+  try {
+    return JSON.parse(body);
+  } catch {
+    const dataLines = String(body).split(/\r?\n/)
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice('data:'.length).trim())
+      .filter((line) => line && line !== '[DONE]');
+    for (let i = dataLines.length - 1; i >= 0; i--) {
+      try {
+        return JSON.parse(dataLines[i]);
+      } catch {
+        // keep looking at earlier events
+      }
+    }
+    return null;
   }
-  return result.ts;
+}
+
+// Finds the posted message's ts in an MCP tools/call result. The
+// slack_send_message result carries it as message_ts inside a JSON
+// text content item (message_context.message_ts in practice), and
+// the message_link in the same text embeds it as p<seconds><micros>.
+function slackMcpMessageTs(result) {
+  const texts = [];
+  const walk = (value) => {
+    if (!value || typeof value !== 'object') return null;
+    if (typeof value.message_ts === 'string' && value.message_ts) {
+      return value.message_ts;
+    }
+    if (typeof value.text === 'string') texts.push(value.text);
+    const values = Array.isArray(value) ? value : Object.values(value);
+    for (const v of values) {
+      const found = walk(v);
+      if (found) return found;
+    }
+    return null;
+  };
+  const direct = walk(result);
+  if (direct) return direct;
+  for (const text of texts) {
+    try {
+      const found = walk(JSON.parse(text));
+      if (found) return found;
+    } catch {
+      // not JSON text; fall through to the link form below
+    }
+    const link = text.match(/\/p(\d{10})(\d{6})\b/);
+    if (link) return link[1] + '.' + link[2];
+  }
+  return '';
+}
+
+function postToInstinct(text, threadTs) {
+  const { token, channel } = slackConfig();
+  const args = { channel_id: channel, message: text };
+  if (threadTs) args.thread_ts = threadTs;
+  let parsed;
+  let status;
+  try {
+    const response = UrlFetchApp.fetch(SLACK_MCP_URL, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        Accept: 'application/json, text/event-stream',
+      },
+      payload: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'slack_send_message', arguments: args },
+      }),
+      muteHttpExceptions: true,
+    });
+    status = response.getResponseCode();
+    parsed = parseSlackMcpBody(response.getContentText());
+  } catch {
+    // Do not show the token or the remote response in the logs.
+    throw new Error('Slack MCP request failed');
+  }
+  if (status !== 200 || !parsed || parsed.error || !parsed.result || parsed.result.isError) {
+    const detail = parsed && parsed.error && typeof parsed.error.message === 'string'
+      ? parsed.error.message
+      : '';
+    throw new Error('Slack MCP request failed' + (detail ? ': ' + detail : ''));
+  }
+  const ts = slackMcpMessageTs(parsed.result);
+  if (!ts) throw new Error('Slack MCP request failed: no ts');
+  return ts;
 }
 
 // The Slack ts values of this conversation's outgoing messages:
@@ -1637,4 +1725,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, saveTransferredAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };

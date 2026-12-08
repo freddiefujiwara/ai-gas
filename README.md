@@ -70,7 +70,9 @@ Run `setup()` once from the editor: it generates `API_TOKEN` and
 already set). Set the remaining properties by hand: `ALLOWED_EMAIL`,
 `GOOGLE_CLIENT_ID`, `GROQ_TOKEN`, `GROQ_API_KEY`, `MUSE_EMAIL`,
 `SLACK_USER_TOKEN` and `SLACK_INSTINCT_CHANNEL_ID` (the instinct
-engine's Slack user token and DM channel id)
+engine's Slack user token and DM channel id; the Slack app behind
+the token needs MCP server access enabled, as instinct ignores
+chat.postMessage posts)
 (Muse's mailbox address, required), and optionally `GROQ_MODEL`.
 Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in
