@@ -132,17 +132,17 @@
  * the messages sheet as a JSON array and returned by "result".
  * A failed import never blocks the reply body. Deleting a
  * conversation, and the 30-day purge, trash its Drive files too.
- * A monthly batch (cleanupOrphanAttachments, also runnable by
- * hand from the editor) sweeps the same folder for orphaned
- * images the sheet never recorded: image files older than
- * RETENTION_DAYS that no message row here references go to the
- * Drive trash (never a hard delete). Production and staging
- * share the API/ai folder, so when PEER_EXEC_URL /
+ * An orphan sweep (cleanupOrphanAttachments, also runnable by
+ * hand from the editor) runs every few hours over the same
+ * folder: image files no message row here references go to the
+ * Drive trash (never a hard delete) once they are a few hours
+ * old, so an orphan is gone well within 24 hours while a file
+ * whose recording is still in flight is never swept. Production
+ * and staging share the API/ai folder, so when PEER_EXEC_URL /
  * PEER_API_TOKEN name the other deployment, its referenced
  * file ids are checked too and a failed peer check aborts the
- * sweep without trashing anything. Either way, an image older
- * than the retention window stops rendering in /ai once swept:
- * that is the retention spec, matching the 30-day row purge.
+ * sweep without trashing anything. Referenced files are kept
+ * regardless of age here; the 30-day purge above retires them.
  * This needs the Drive scope in appsscript.json; after the scope
  * was added the owner has to re-authorize the project once, or the
  * import fails (silently) while reply text keeps working.
@@ -184,7 +184,7 @@
  *                  channel id; set manually, never in code
  *   PEER_EXEC_URL  optional /exec URL of the other deployment
  *                  (production <-> staging) sharing API/ai; the
- *                  monthly orphan sweep asks it which attachment
+ *                  orphan sweep asks it which attachment
  *                  files it still references
  *   PEER_API_TOKEN the other deployment's API_TOKEN, for the
  *                  peer check above; set manually, never in code
@@ -208,10 +208,17 @@ const RSS_DESCRIPTION_LENGTH = 600;
 const FRONT_URL = 'https://freddiefujiwara.com/ai/';
 const POLL_HANDLER = 'collectReplies';
 const CLEANUP_HANDLER = 'cleanupOrphanAttachments';
-// One monthly sweep trashes at most this many orphans, so a huge
-// backlog cannot run into the execution time limit; the rest wait
-// for the next run (or a manual re-run).
+// One sweep trashes at most this many orphans, so a huge backlog
+// cannot run into the execution time limit; the rest wait for the
+// next run (or a manual re-run).
 const ORPHAN_CLEANUP_MAX_PER_RUN = 500;
+// An unreferenced image is swept only once it is this old, so a
+// file created moments ago whose message row is not recorded yet
+// is never mistaken for an orphan. With the sweep running every
+// ORPHAN_CLEANUP_INTERVAL_HOURS, an orphan is trashed at most
+// grace + interval after creation: well within 24 hours.
+const ORPHAN_GRACE_HOURS = 6;
+const ORPHAN_CLEANUP_INTERVAL_HOURS = 6;
 // instinct often posts a short acknowledgement before the real
 // answer, so a replied instinct request keeps being collected for
 // this long after its last activity; result also collects on read.
@@ -840,16 +847,17 @@ function peerReferencedAttachmentIds() {
   return new Set(body.fileIds.map(String));
 }
 
-// Monthly orphan sweep over API/ai, complementing the 30-day row
-// purge in collectReplies: that purge only trashes files recorded
-// in the sheet and only while collection runs, so files whose
-// import was never recorded (or whose rows are already gone) pile
-// up. Here, image files older than RETENTION_DAYS that neither
-// this deployment nor a configured peer references go to the
-// Drive trash. Referenced and younger files stay, as do non-image
+// Orphan sweep over API/ai, complementing the 30-day row purge
+// in collectReplies: that purge only trashes files recorded in
+// the sheet and only while collection runs, so files whose import
+// was never recorded (or whose rows are already gone) pile up.
+// Here, image files that neither this deployment nor a configured
+// peer references go to the Drive trash once they are
+// ORPHAN_GRACE_HOURS old, so orphans disappear within 24 hours
+// of creation. Referenced files stay however old they are (the
+// 30-day purge retires those), as do younger and non-image
 // files. Runnable by hand from the editor; logs and returns the
-// counts. A file swept here no longer renders in /ai, which is
-// the retention spec for anything that old.
+// counts.
 export function cleanupOrphanAttachments() {
   const summary = {
     scanned: 0, trashed: 0, keptReferenced: 0, keptYoung: 0,
@@ -867,7 +875,7 @@ export function cleanupOrphanAttachments() {
       summary.peerChecked = true;
       peer.forEach((id) => referenced.add(id));
     }
-    const cutoff = Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
+    const cutoff = Date.now() - ORPHAN_GRACE_HOURS * 60 * 60 * 1000;
     const files = getAttachmentsFolder().getFiles();
     while (files.hasNext()) {
       if (summary.trashed >= ORPHAN_CLEANUP_MAX_PER_RUN) break;
@@ -900,17 +908,18 @@ export function cleanupOrphanAttachments() {
   return summary;
 }
 
-// Installs the monthly sweep trigger once (the 1st, around 04:00
-// project time). Called from setup() and from the daily purge, so
-// an existing deployment picks it up without a manual step; a
-// failure here must never break collection or setup.
-function ensureMonthlyCleanupTrigger() {
+// Installs the orphan sweep trigger once, running every
+// ORPHAN_CLEANUP_INTERVAL_HOURS. Called from setup() and from the
+// daily purge, so an existing deployment picks it up without a
+// manual step; a failure here must never break collection or
+// setup.
+function ensureCleanupTrigger() {
   try {
     const exists = ScriptApp.getProjectTriggers()
       .some((t) => t.getHandlerFunction() === CLEANUP_HANDLER);
     if (!exists) {
       ScriptApp.newTrigger(CLEANUP_HANDLER).timeBased()
-        .onMonthDay(1).atHour(4).create();
+        .everyHours(ORPHAN_CLEANUP_INTERVAL_HOURS).create();
     }
   } catch (err) {
     // next daily purge (or setup run) retries
@@ -1689,7 +1698,7 @@ function purgeOldRows(now) {
   const today = Utilities.formatDate(now, TIME_ZONE, 'yyyy-MM-dd');
   if (getProp('LAST_PURGE_DATE') === today) return;
   setProp('LAST_PURGE_DATE', today);
-  ensureMonthlyCleanupTrigger();
+  ensureCleanupTrigger();
   const cutoff = now.getTime() - RETENTION_DAYS * 24 * 60 * 60 * 1000;
   [REQUESTS_SHEET, MESSAGES_SHEET].forEach((name) => {
     const headers = name === REQUESTS_SHEET ? REQUESTS_HEADERS : MESSAGES_HEADERS;
@@ -1968,7 +1977,7 @@ export function setup() {
   getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   getSheet(SESSIONS_SHEET, SESSIONS_HEADERS);
-  ensureMonthlyCleanupTrigger();
+  ensureCleanupTrigger();
   Logger.log('API_TOKEN: ' + getProp('API_TOKEN'));
   Logger.log('RSS_TOKEN: ' + getProp('RSS_TOKEN'));
   Logger.log('SPREADSHEET_ID: ' + getProp('SPREADSHEET_ID'));
@@ -1980,4 +1989,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureMonthlyCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };

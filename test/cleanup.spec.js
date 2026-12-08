@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as Code from '../src/Code.js';
 
-// Monthly orphan sweep over the API/ai Drive folder. All fixtures
+// Orphan sweep over the API/ai Drive folder. All fixtures
 // are dummy data.
 
 const TOKEN = 'dummy-api-token';
-const DAY = 24 * 60 * 60 * 1000;
+const HOUR = 60 * 60 * 1000;
 let props;
 let sheets;
 let driveFiles;
@@ -30,11 +30,11 @@ function makeSheet(name) {
   };
 }
 
-function driveFile(id, ageDays, mimeType = 'image/png') {
+function driveFile(id, ageHours, mimeType = 'image/png') {
   return {
     id,
     mimeType,
-    created: new Date(Date.now() - ageDays * DAY),
+    created: new Date(Date.now() - ageHours * HOUR),
     trashed: false,
     getId() { return this.id; },
     getMimeType() { return this.mimeType; },
@@ -89,14 +89,12 @@ beforeEach(() => {
     newTrigger: vi.fn((handler) => ({
       timeBased: () => ({
         everyMinutes: () => ({ create: () => ({}) }),
-        onMonthDay: () => ({
-          atHour: () => ({
-            create: () => {
-              const t = { getHandlerFunction: () => handler };
-              triggers.push(t);
-              return t;
-            },
-          }),
+        everyHours: (hours) => ({
+          create: () => {
+            const t = { getHandlerFunction: () => handler, hours };
+            triggers.push(t);
+            return t;
+          },
         }),
       }),
     })),
@@ -134,12 +132,12 @@ afterEach(() => {
 });
 
 describe('cleanupOrphanAttachments', () => {
-  it('trashes only old, unreferenced images', () => {
+  it('trashes only unreferenced images past the grace period', () => {
     seedMessages([{ name: 'kept.png', url: 'https://example.invalid/kept', fileId: 'kept-old' }]);
-    const orphan = driveFile('orphan-old', 31);
-    const referenced = driveFile('kept-old', 31);
-    const young = driveFile('orphan-young', 10);
-    const doc = driveFile('old-doc', 31, 'application/pdf');
+    const orphan = driveFile('orphan-old', 7);
+    const referenced = driveFile('kept-old', 24 * 31);
+    const young = driveFile('orphan-young', 1);
+    const doc = driveFile('old-doc', 24 * 31, 'application/pdf');
     driveFiles = [orphan, referenced, young, doc];
 
     const summary = Code.cleanupOrphanAttachments();
@@ -201,10 +199,14 @@ describe('cleanupOrphanAttachments', () => {
     expect(post({ token: 'wrong', action: 'attachment_ids' }).ok).toBe(false);
   });
 
-  it('installs the monthly trigger only once', () => {
-    Code.ensureMonthlyCleanupTrigger();
-    Code.ensureMonthlyCleanupTrigger();
+  it('installs the sweep trigger only once, every 6 hours', () => {
+    Code.ensureCleanupTrigger();
+    Code.ensureCleanupTrigger();
     expect(triggers).toHaveLength(1);
     expect(triggers[0].getHandlerFunction()).toBe('cleanupOrphanAttachments');
+    expect(triggers[0].hours).toBe(6);
+    // grace + interval stays within the 24-hour orphan deadline
+    expect(Code.ORPHAN_GRACE_HOURS + Code.ORPHAN_CLEANUP_INTERVAL_HOURS)
+      .toBeLessThanOrEqual(24);
   });
 });
