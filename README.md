@@ -26,7 +26,13 @@ unset, every call is refused.
 | POST | `{token, action:"ask", prompt}` | `{ok, id, status:"pending"}` |
 | POST | `{token, action:"ask", prompt, engine:"groq"}` | `{ok, id, status:"replied", engine:"groq"}` — answered by Groq on the spot, no mail |
 | POST | `{token, action:"ask", prompt, engine:"instinct"}` | `{ok, id, status:"pending", engine:"instinct"}` — posted to the instinct agent's Slack DM; thread replies are collected like mail replies (chat only) |
+| POST | `{token, action:"upload", name, mimeType, data}` | `{ok, attachment:{fileId, name, url}}` — saves a base64 image (png/jpeg/webp/gif, max 10 MB) into `API/ai` shared as ANYONE_WITH_LINK/VIEW; `url` is the lh3 link |
 | POST | `{token, action:"answer", id, text}` | `{ok, id, status, round}` (Groq conversations resend their stored history) |
+
+`ask` and `answer` also accept `attachments:[{fileId}]` (max 4, each an
+unreferenced upload from `action:"upload"` in `API/ai`). The text sent
+to the engine then carries a `添付画像 (N枚):` block with the lh3 links
+(the links count toward the prompt length cap; Groq refuses attachments).
 | POST | `{token, action:"rename", id, title}` | `{ok, id, title}` (max 100 chars; empty clears the name) |
 | POST | `{token, action:"delete", id}` | `{ok, id}` (removes the sheet rows and trashes the conversation's attachment files; the mail thread itself is not deleted) |
 | GET | `?token=...&action=result&id=...` | request status, `engine`, `title` + full message history; each message carries `attachments` (imported reply images as `{name, url, fileId}`, empty when none) |
