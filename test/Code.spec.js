@@ -858,6 +858,30 @@ describe('reply RSS feed', () => {
   });
 });
 
+describe('search', () => {
+  it('finds conversations by message text, case-insensitively, with a snippet', () => {
+    const a = post({ token: TOKEN, action: 'ask', prompt: 'Dummy alpha banana question' });
+    const b = post({ token: TOKEN, action: 'ask', prompt: 'Dummy unrelated question' });
+    sheets['messages'].appendRow([b.id, 1, 'in', 'The reply mentions BANANA bread here', '2026-11-25T01:00:00.000Z', 'msg-s1']);
+    const res = get({ token: TOKEN, action: 'search', q: 'banana' });
+    expect(res.ok).toBe(true);
+    expect(res.requests.map((r) => r.id).sort()).toEqual([a.id, b.id].sort());
+    const hit = res.requests.find((r) => r.id === b.id);
+    expect(hit.matches).toBe(1);
+    expect(hit.snippet).toContain('BANANA');
+    expect(hit.preview).toBe('Dummy unrelated question');
+  });
+  it('returns nothing for a miss, and rejects an empty or over-long query', () => {
+    post({ token: TOKEN, action: 'ask', prompt: 'Dummy question' });
+    expect(get({ token: TOKEN, action: 'search', q: 'zzzz-no-match' }).requests).toEqual([]);
+    expect(get({ token: TOKEN, action: 'search', q: '  ' }).ok).toBe(false);
+    expect(get({ token: TOKEN, action: 'search', q: 'x'.repeat(101) }).ok).toBe(false);
+  });
+  it('requires the token', () => {
+    expect(get({ action: 'search', q: 'dummy' }).ok).toBe(false);
+  });
+});
+
 describe('rss: Instinct replies only while unread', () => {
   const rss = () => Code.doGet({ parameter: { action: 'rss', token: 'rss-dummy' } }).text;
   const addInstinct = (id, readAt) => {
