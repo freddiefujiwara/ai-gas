@@ -161,14 +161,14 @@ describe('upload', () => {
     const res = upload();
     expect(res).toEqual({
       ok: true,
-      attachment: { name: 'shot.png', url: 'https://lh3.googleusercontent.com/d/drive-1', fileId: 'drive-1' },
+      attachment: { name: 'shot.png', url: 'https://lh3.googleusercontent.com/d/drive-1', fileId: 'drive-1', contentType: 'image/png' },
     });
     expect(files['drive-1'].sharing).toEqual(['ANYONE_WITH_LINK', 'VIEW']);
   });
 
   it('rejects non-image and svg types, empty data and oversized files', () => {
-    expect(upload({ contentType: 'video/mp4' }).ok).toBe(false);
     expect(upload({ contentType: 'image/svg+xml' }).ok).toBe(false);
+    expect(upload({ contentType: 'application/pdf' }).ok).toBe(false);
     expect(upload({ dataBase64: '' }).ok).toBe(false);
     global.Utilities.base64Decode = vi.fn(() => ({ length: Code.MAX_ATTACHMENT_BYTES + 1 }));
     expect(upload().ok).toBe(false);
@@ -177,6 +177,21 @@ describe('upload', () => {
 
   it('requires authentication', () => {
     expect(post({ action: 'upload', name: 'a.png', contentType: 'image/png', dataBase64: 'AAAA' }).ok).toBe(false);
+  });
+
+  it('saves a video shared by link and returns the Drive player url', () => {
+    const res = upload({ name: 'clip.mp4', contentType: 'video/mp4' });
+    expect(res).toEqual({
+      ok: true,
+      attachment: { name: 'clip.mp4', url: 'https://drive.google.com/file/d/drive-1/view', fileId: 'drive-1', contentType: 'video/mp4' },
+    });
+    expect(files['drive-1'].sharing).toEqual(['ANYONE_WITH_LINK', 'VIEW']);
+  });
+
+  it('rejects videos over 30MB', () => {
+    global.Utilities.base64Decode = vi.fn(() => ({ length: Code.MAX_VIDEO_BYTES + 1 }));
+    expect(upload({ contentType: 'video/mp4' }).ok).toBe(false);
+    expect(Object.keys(files)).toHaveLength(0);
   });
 });
 
@@ -251,5 +266,31 @@ describe('ask / answer with attachments', () => {
     const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'plain' });
     expect(res.ok).toBe(true);
     expect(slackPosts[0].text).toBe('plain');
+  });
+
+  it('instinct ask posts the text plus the Drive link for a video', () => {
+    const a = upload({ name: 'clip.mp4', contentType: 'video/mp4' }).attachment;
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'この動画を見て', attachments: [{ fileId: a.fileId }] });
+    expect(res.ok).toBe(true);
+    expect(slackPosts[0].text).toBe('この動画を見て\n\n添付動画 (1本):\nhttps://drive.google.com/file/d/drive-1/view');
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.messages[0].attachments).toEqual([a]);
+  });
+
+  it('images and a video coexist in one message', () => {
+    const img = upload().attachment;
+    const vid = upload({ name: 'clip.webm', contentType: 'video/webm' }).attachment;
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: '両方', attachments: [{ fileId: img.fileId }, { fileId: vid.fileId }] });
+    expect(res.ok).toBe(true);
+    expect(slackPosts[0].text).toContain('添付画像 (1枚):\nhttps://lh3.googleusercontent.com/d/drive-1');
+    expect(slackPosts[0].text).toContain('添付動画 (1本):\nhttps://drive.google.com/file/d/drive-2/view');
+  });
+
+  it('refuses a second video', () => {
+    const v1 = upload({ name: 'a.mp4', contentType: 'video/mp4' }).attachment;
+    const v2 = upload({ name: 'b.mp4', contentType: 'video/mp4' }).attachment;
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'x', attachments: [{ fileId: v1.fileId }, { fileId: v2.fileId }] });
+    expect(res.ok).toBe(false);
+    expect(slackPosts).toHaveLength(0);
   });
 });
