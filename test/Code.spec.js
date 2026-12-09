@@ -879,6 +879,9 @@ describe('search', () => {
   });
   it('requires the token', () => {
     expect(get({ action: 'search', q: 'dummy' }).ok).toBe(false);
+  });
+});
+
 describe('rss: Instinct replies only while unread', () => {
   const rss = () => Code.doGet({ parameter: { action: 'rss', token: 'rss-dummy' } }).text;
   const addInstinct = (id, readAt) => {
