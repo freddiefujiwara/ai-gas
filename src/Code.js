@@ -1566,6 +1566,25 @@ function recoverInstinctRootTs(request, storedTs) {
   return found.ts;
 }
 
+// The round a collected reply belongs to: the round of the newest
+// outgoing message posted at or before the reply. Stamping every
+// reply with the request's current round (the old behaviour) filed a
+// slow reply to question N under round N+1 whenever the owner had
+// already sent N+1, so the app showed it after the newer question.
+function replyRoundFor(request, replyTs, messageRows) {
+  const ts = Number(replyTs);
+  let round = 0;
+  (messageRows || loadMessageRows())
+    .filter((m) => m.id === request.id && m.direction === 'out' && m.msg_id)
+    .forEach((m) => {
+      const outTs = Number(m.msg_id);
+      if (Number.isFinite(outTs) && Number.isFinite(ts) && outTs <= ts) {
+        round = Math.max(round, Number(m.round || 1));
+      }
+    });
+  return round || Number(request.round || 1);
+}
+
 // Collects instinct's thread replies for one request. Returns true
 // when at least one new reply was stored.
 function collectInstinctReplies(request, seen, messageRows) {
@@ -1618,7 +1637,7 @@ function collectInstinctReplies(request, seen, messageRows) {
     if (!text.trim() && files.length === 0) return;
     seen.add(m.ts);
     appendMessage(
-      request.id, Number(request.round || 1), 'in', text,
+      request.id, replyRoundFor(request, m.ts, messageRows), 'in', text,
       new Date(Number(m.ts) * 1000), m.ts, saveSlackImageAttachments(files),
     );
     gotReply = true;
@@ -1858,8 +1877,11 @@ function doAnswer(id, text, model, attachmentList) {
   return { ok: true, id, status: 'pending', round };
 }
 
-function doResult(id, app) {
-  collectInstinctOnRead(id);
+// collect=false (the app's fast first read) skips the Slack
+// round trip so a stored conversation opens at sheet speed; the
+// app then reads again without it to pick up fresh replies.
+function doResult(id, app, collect) {
+  if (collect !== false && String(collect) !== '0' && String(collect) !== 'false') collectInstinctOnRead(id);
   const { request } = findRequest(id);
   if (!request) throw new Error('request not found');
   // A conversation is only visible to its own app; without an app
@@ -2333,7 +2355,7 @@ export function doGet(e) {
       return doRss();
     }
     if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
-    if (params.action === 'result') return jsonOut(doResult(params.id, params.app));
+    if (params.action === 'result') return jsonOut(doResult(params.id, params.app, params.collect));
     if (params.action === 'list') return jsonOut(doList(params.app, params.kind));
     return fail(new Error('unknown action'));
   } catch (err) {
