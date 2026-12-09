@@ -276,6 +276,8 @@ const GROQ_ALLOWED_MODELS = [
 ];
 const MAX_ATTACHMENTS_PER_MESSAGE = 4;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+const MAX_VIDEOS_PER_MESSAGE = 1;
+const MAX_VIDEO_BYTES = 30 * 1024 * 1024;
 const SESSIONS_HEADERS = ['token_hash', 'issued_at', 'expires_at'];
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SHARE_LINK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -623,7 +625,13 @@ function parseAttachments(raw) {
   if (!Array.isArray(parsed)) return [];
   return parsed
     .filter((a) => a && a.url)
-    .map((a) => ({ name: String(a.name || ''), url: String(a.url), fileId: String(a.fileId || '') }));
+    .map((a) => ({
+      name: String(a.name || ''),
+      url: String(a.url),
+      fileId: String(a.fileId || ''),
+      // absent on attachments stored before videos existed (= images)
+      ...(a.contentType ? { contentType: String(a.contentType) } : {}),
+    }));
 }
 
 function readMessages(id) {
@@ -847,23 +855,33 @@ function trashAttachmentFiles(attachments) {
 // upload in API/ai, so a request can never point at (and later
 // trash) any other Drive file.
 const UPLOAD_ALLOWED_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+const UPLOAD_ALLOWED_VIDEO_TYPES = ['video/mp4', 'video/quicktime', 'video/webm'];
 
 function doUpload(name, contentType, dataBase64) {
   const type = String(contentType || '').toLowerCase();
-  if (UPLOAD_ALLOWED_TYPES.indexOf(type) < 0) throw new Error('unsupported image type');
+  const isVideo = UPLOAD_ALLOWED_VIDEO_TYPES.indexOf(type) >= 0;
+  if (!isVideo && UPLOAD_ALLOWED_TYPES.indexOf(type) < 0) throw new Error('unsupported image type');
   if (typeof dataBase64 !== 'string' || !dataBase64) throw new Error('image data is empty');
   const bytes = Utilities.base64Decode(dataBase64);
   if (!bytes || !bytes.length) throw new Error('image data is empty');
-  if (bytes.length > MAX_ATTACHMENT_BYTES) throw new Error('image is too large');
-  const cleanName = String(name || 'image').replace(/[\r\n\\/]/g, '_').slice(0, 100) || 'image';
+  if (bytes.length > (isVideo ? MAX_VIDEO_BYTES : MAX_ATTACHMENT_BYTES)) {
+    throw new Error(isVideo ? 'video is too large' : 'image is too large');
+  }
+  const fallback = isVideo ? 'video' : 'image';
+  const cleanName = String(name || fallback).replace(/[\r\n\\/]/g, '_').slice(0, 100) || fallback;
   const file = getAttachmentsFolder().createFile(Utilities.newBlob(bytes, type, cleanName));
   file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
   return {
     ok: true,
     attachment: {
       name: cleanName,
-      url: 'https://lh3.googleusercontent.com/d/' + file.getId(),
+      // lh3 serves images directly; videos get the Drive player
+      // page (the front end builds the /preview embed from the id).
+      url: isVideo
+        ? 'https://drive.google.com/file/d/' + file.getId() + '/view'
+        : 'https://lh3.googleusercontent.com/d/' + file.getId(),
       fileId: file.getId(),
+      contentType: type,
     },
   };
 }
@@ -892,13 +910,24 @@ function resolveOutgoingAttachments(list) {
       if (parents.next().getId() === folderId) inFolder = true;
     }
     const type = String(file.getMimeType ? file.getMimeType() : '').toLowerCase();
-    if (!inFolder || UPLOAD_ALLOWED_TYPES.indexOf(type) < 0) throw new Error('invalid attachment');
+    const isVideo = UPLOAD_ALLOWED_VIDEO_TYPES.indexOf(type) >= 0;
+    if (!inFolder || (!isVideo && UPLOAD_ALLOWED_TYPES.indexOf(type) < 0)) throw new Error('invalid attachment');
     return {
       name: String(file.getName() || ''),
-      url: 'https://lh3.googleusercontent.com/d/' + fileId,
+      url: isVideo
+        ? 'https://drive.google.com/file/d/' + fileId + '/view'
+        : 'https://lh3.googleusercontent.com/d/' + fileId,
       fileId,
+      contentType: type,
     };
   });
+}
+
+// A message can carry one video (its size dominates a request);
+// images stay bounded by MAX_ATTACHMENTS_PER_MESSAGE in total.
+function checkVideoCount(attachments) {
+  const videos = attachments.filter((a) => a.contentType && a.contentType.indexOf('video/') === 0);
+  if (videos.length > MAX_VIDEOS_PER_MESSAGE) throw new Error('too many videos');
 }
 
 // The text an engine receives: the request plus one link per image.
@@ -906,8 +935,21 @@ function resolveOutgoingAttachments(list) {
 // column carries the images.
 function textWithAttachmentLinks(text, attachments) {
   if (!attachments || !attachments.length) return text;
-  return text + '\n\n添付画像 (' + attachments.length + '枚):\n'
-    + attachments.map((a) => a.url).join('\n');
+  // attachments stored before videos existed carry no contentType;
+  // they are images.
+  const isVideo = (a) => a.contentType && a.contentType.indexOf('video/') === 0;
+  const images = attachments.filter((a) => !isVideo(a));
+  const videos = attachments.filter(isVideo);
+  let out = text;
+  if (images.length) {
+    out += '\n\n添付画像 (' + images.length + '枚):\n'
+      + images.map((a) => a.url).join('\n');
+  }
+  if (videos.length) {
+    out += '\n\n添付動画 (' + videos.length + '本):\n'
+      + videos.map((a) => a.url).join('\n');
+  }
+  return out;
 }
 
 // Every Drive file id this deployment's message rows reference.
@@ -1399,6 +1441,7 @@ function doAsk(prompt, engine, model, kind, attachmentList) {
     return doGroqAsk(text, model, kind);
   }
   const attachments = resolveOutgoingAttachments(attachmentList);
+  checkVideoCount(attachments);
   if (engine === 'instinct') return doInstinctAsk(text, kind, attachments);
   const wire = textWithAttachmentLinks(text, attachments);
   if (wire.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
@@ -1536,6 +1579,7 @@ function doAnswer(id, text, model, attachmentList) {
     return doGroqAnswer(sheet, request, body, model);
   }
   const attachments = resolveOutgoingAttachments(attachmentList);
+  checkVideoCount(attachments);
   if (engineOf(request) === 'instinct') return doInstinctAnswer(sheet, request, body, attachments);
   const wire = textWithAttachmentLinks(body, attachments);
   if (wire.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
@@ -2140,4 +2184,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { doUpload, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { doUpload, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
