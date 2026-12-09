@@ -266,6 +266,28 @@ describe('instinct conversations through the ask/answer API', () => {
     ]);
   });
 
+  it('files a late reply under the round of the question it follows', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'first' });
+    // the owner sends round 2 before the answer to round 1 is collected
+    post({ token: TOKEN, action: 'answer', id: res.id, text: 'second' });
+    // the answer to round 1 was posted between the two questions
+    threadMessages.splice(1, 0, { ts: '1700000001.500000', user: 'UINSTINCT', text: 'answer to first' });
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    // rows are stored in arrival order; the app sorts by round
+    const reply = detail.messages.find((m) => m.direction === 'in');
+    expect(reply.text).toBe('answer to first');
+    expect(reply.round).toBe(1);
+  });
+
+  it('skips the Slack collection when result is read with collect=0', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({ ts: '1700000010.000002', user: 'UINSTINCT', text: 'the answer' });
+    const fast = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(fast.messages.map((m) => m.direction)).toEqual(['out']);
+    const full = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(full.messages.map((m) => m.direction)).toEqual(['out', 'in']);
+  });
+
   it('posts a follow-up into the same Slack thread', () => {
     const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'first' });
     const rootTs = slackPosts[0].ts;
