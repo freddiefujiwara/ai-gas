@@ -928,13 +928,128 @@ function chunkNameOf(index) {
   return 'chunk-' + ('0000' + index).slice(-4);
 }
 
+// The Drive resumable-upload endpoint assembleChunkedVideo relays the
+// slices through.
+const DRIVE_RESUMABLE_URL = 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable';
+
+// One Drive API call authenticated with the script's own OAuth token
+// (the appsscript.json scopes already include auth/drive). Never
+// throws on HTTP errors; a network-level failure still throws.
+function driveApiFetch(url, options) {
+  const opts = Object.assign({ muteHttpExceptions: true }, options);
+  opts.headers = Object.assign({ Authorization: 'Bearer ' + ScriptApp.getOAuthToken() }, opts.headers);
+  const res = UrlFetchApp.fetch(url, opts);
+  return { code: res.getResponseCode(), res };
+}
+
+// Join the slices in `folder` into the finished video in API/ai.
+//
+// Joining ~100 MB in a JS array ran past the Apps Script memory and
+// 6-minute execution limits (a byte[] in V8 is a plain array of
+// numbers), so the last chunk's request died mid-assembly and the
+// upload failed. This relay never holds more than one slice in
+// memory: it opens a resumable upload session against the Drive API
+// with the script's own OAuth token, PUTs the slices in order with
+// Content-Range, and the final PUT returns the created file. A
+// transient PUT failure is recovered with the documented status probe
+// (an empty "bytes */total" PUT reports how far the session got)
+// before one resend, so a retried slice is never written twice. Any
+// other failure throws; the caller then trashes the chunk folder and
+// the client restarts with a fresh uploadId.
+function assembleChunkedVideo(folder, total, type, cleanName) {
+  const parts = [];
+  let totalBytes = 0;
+  for (let i = 0; i < total; i += 1) {
+    const it = folder.getFilesByName(chunkNameOf(i));
+    if (!it.hasNext()) throw new Error('missing chunk ' + i);
+    const f = it.next();
+    if (typeof f.isTrashed === 'function' && f.isTrashed()) throw new Error('missing chunk ' + i);
+    const size = f.getSize();
+    if (!size) throw new Error('missing chunk ' + i);
+    parts.push({ file: f, size });
+    totalBytes += size;
+  }
+  if (totalBytes > MAX_VIDEO_BYTES) throw new Error('video is too large');
+
+  const start = driveApiFetch(DRIVE_RESUMABLE_URL, {
+    method: 'post',
+    contentType: 'application/json; charset=UTF-8',
+    headers: {
+      'X-Upload-Content-Type': type,
+      'X-Upload-Content-Length': String(totalBytes),
+    },
+    payload: JSON.stringify({ name: cleanName, mimeType: type, parents: [getAttachmentsFolder().getId()] }),
+  });
+  if (start.code !== 200) throw new Error('video assembly failed (start): HTTP ' + start.code);
+  const startHeaders = start.res.getHeaders();
+  const sessionUri = startHeaders['Location'] || startHeaders['location'];
+  if (!sessionUri) throw new Error('video assembly failed (start): no session uri');
+
+  let offset = 0;
+  let fileId = '';
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    const last = i === parts.length - 1;
+    const end = offset + part.size - 1;
+    const expected = last ? [200, 201] : [308];
+    const putOptions = {
+      method: 'put',
+      headers: { 'Content-Range': 'bytes ' + offset + '-' + end + '/' + totalBytes },
+      payload: part.file.getBlob().getBytes(),
+    };
+    let attempt = null;
+    try {
+      attempt = driveApiFetch(sessionUri, putOptions);
+    } catch (err) { attempt = null; }
+    if (attempt && attempt.code >= 400 && attempt.code < 500) {
+      throw new Error('video assembly failed (chunk ' + i + '): HTTP ' + attempt.code);
+    }
+    if (!attempt || expected.indexOf(attempt.code) < 0) {
+      // Transient failure (5xx or network): ask the session how far it
+      // got, then resend the slice once. The probe also catches the
+      // case where the final PUT had in fact completed.
+      let probe = null;
+      try {
+        probe = driveApiFetch(sessionUri, { method: 'put', headers: { 'Content-Range': 'bytes */' + totalBytes } });
+      } catch (err) { probe = null; }
+      if (probe && (probe.code === 200 || probe.code === 201)) {
+        attempt = probe;
+      } else {
+        if (!probe || probe.code !== 308) {
+          throw new Error('video assembly failed (chunk ' + i + ' probe): HTTP ' + (probe ? probe.code : 'network'));
+        }
+        const headers = probe.res.getHeaders();
+        const m = /bytes=0-(\d+)/.exec(String(headers['Range'] || headers['range'] || ''));
+        const have = m ? Number(m[1]) + 1 : 0;
+        if (have !== offset) throw new Error('video assembly failed (chunk ' + i + '): session out of sync');
+        try {
+          attempt = driveApiFetch(sessionUri, putOptions);
+        } catch (err) { attempt = null; }
+        if (!attempt || expected.indexOf(attempt.code) < 0) {
+          throw new Error('video assembly failed (chunk ' + i + '): HTTP ' + (attempt ? attempt.code : 'network'));
+        }
+      }
+    }
+    if (last) {
+      let body = null;
+      try { body = JSON.parse(attempt.res.getContentText() || '{}'); } catch (err) { body = null; }
+      fileId = body && body.id ? String(body.id) : '';
+    }
+    offset = end + 1;
+  }
+  if (!fileId) throw new Error('video assembly failed: no file id');
+  const file = DriveApp.getFileById(fileId);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return file;
+}
+
 // One slice of a chunked video upload (action "upload_chunk"). The
 // front end slices the file into MAX_VIDEO_CHUNK_BYTES pieces so each
 // request body stays far under the web app's ~50 MB inbound limit,
 // and sends them in order; every slice lands as a file in
-// API/<CHUNKS_FOLDER_NAME>/<uploadId>/ and the last one joins them
+// API/<CHUNKS_FOLDER_NAME>/<uploadId>/ and the last one relays them
 // into the finished video in API/ai (same sharing and retention as a
-// single-shot upload). The chunk folder is trashed once the video is
+// single-shot upload; see assembleChunkedVideo). The chunk folder is trashed once the video is
 // assembled, and also when assembly fails, so a broken upload never
 // leaves half a video behind; an abandoned upload (the last chunk
 // never arrives) is swept by cleanupOrphanAttachments after
@@ -983,21 +1098,7 @@ function doUploadChunk(body) {
     const doneNow = cache.get(doneKey);
     if (doneNow) return { ok: true, attachment: JSON.parse(doneNow) };
     try {
-      const chunks = [];
-      for (let i = 0; i < total; i += 1) {
-        const it = folder.getFilesByName(chunkNameOf(i));
-        if (!it.hasNext()) throw new Error('missing chunk ' + i);
-        const f = it.next();
-        if (typeof f.isTrashed === 'function' && f.isTrashed()) throw new Error('missing chunk ' + i);
-        chunks.push(f.getBlob().getBytes());
-      }
-      const totalBytes = chunks.reduce((n, c) => n + c.length, 0);
-      if (totalBytes > MAX_VIDEO_BYTES) throw new Error('video is too large');
-      const joined = new Array(totalBytes);
-      let pos = 0;
-      chunks.forEach((c) => { for (let j = 0; j < c.length; j += 1) { joined[pos] = c[j]; pos += 1; } });
-      const file = getAttachmentsFolder().createFile(Utilities.newBlob(joined, type, cleanName));
-      file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+      const file = assembleChunkedVideo(folder, total, type, cleanName);
       const attachment = {
         name: cleanName,
         // Like a single-shot video upload: the front end builds the
@@ -2340,4 +2441,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { doUpload, doUploadChunk, getChunksFolder, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
