@@ -833,6 +833,83 @@ function trashAttachmentFiles(attachments) {
   });
 }
 
+// ------------------------------------------------ outgoing attachments
+
+// Images the owner attaches to a request or answer. The front end
+// uploads each one first (action "upload"); the file lands in the
+// same API/ai folder as received images with the same sharing
+// (anyone with the link can view, so the engines can open the
+// link) and the same retention: it is trashed with its
+// conversation, by the 30-day purge, and by the orphan sweep when
+// it is never referenced by a sent message. ask/answer then name
+// the uploaded files by id; the server rebuilds name and URL from
+// Drive itself and checks that each file really is an unreferenced
+// upload in API/ai, so a request can never point at (and later
+// trash) any other Drive file.
+const UPLOAD_ALLOWED_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
+function doUpload(name, contentType, dataBase64) {
+  const type = String(contentType || '').toLowerCase();
+  if (UPLOAD_ALLOWED_TYPES.indexOf(type) < 0) throw new Error('unsupported image type');
+  if (typeof dataBase64 !== 'string' || !dataBase64) throw new Error('image data is empty');
+  const bytes = Utilities.base64Decode(dataBase64);
+  if (!bytes || !bytes.length) throw new Error('image data is empty');
+  if (bytes.length > MAX_ATTACHMENT_BYTES) throw new Error('image is too large');
+  const cleanName = String(name || 'image').replace(/[\r\n\\/]/g, '_').slice(0, 100) || 'image';
+  const file = getAttachmentsFolder().createFile(Utilities.newBlob(bytes, type, cleanName));
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  return {
+    ok: true,
+    attachment: {
+      name: cleanName,
+      url: 'https://lh3.googleusercontent.com/d/' + file.getId(),
+      fileId: file.getId(),
+    },
+  };
+}
+
+// Turns the {fileId} list of an ask/answer into verified
+// {name, url, fileId} attachments. Throws on anything that is not
+// an unreferenced image uploaded to API/ai.
+function resolveOutgoingAttachments(list) {
+  if (list === undefined || list === null) return [];
+  if (!Array.isArray(list)) throw new Error('attachments must be a list');
+  if (list.length > MAX_ATTACHMENTS_PER_MESSAGE) throw new Error('too many attachments');
+  if (!list.length) return [];
+  const folderId = getAttachmentsFolder().getId();
+  const referenced = referencedAttachmentIds();
+  const seen = new Set();
+  return list.map((item) => {
+    const fileId = item && typeof item.fileId === 'string' ? item.fileId : '';
+    if (!fileId || seen.has(fileId) || referenced.has(fileId)) throw new Error('invalid attachment');
+    seen.add(fileId);
+    let file;
+    try { file = DriveApp.getFileById(fileId); } catch (err) { throw new Error('invalid attachment'); }
+    if (typeof file.isTrashed === 'function' && file.isTrashed()) throw new Error('invalid attachment');
+    const parents = file.getParents();
+    let inFolder = false;
+    while (parents.hasNext()) {
+      if (parents.next().getId() === folderId) inFolder = true;
+    }
+    const type = String(file.getMimeType ? file.getMimeType() : '').toLowerCase();
+    if (!inFolder || UPLOAD_ALLOWED_TYPES.indexOf(type) < 0) throw new Error('invalid attachment');
+    return {
+      name: String(file.getName() || ''),
+      url: 'https://lh3.googleusercontent.com/d/' + fileId,
+      fileId,
+    };
+  });
+}
+
+// The text an engine receives: the request plus one link per image.
+// The stored message keeps the typed text only; its attachments
+// column carries the images.
+function textWithAttachmentLinks(text, attachments) {
+  if (!attachments || !attachments.length) return text;
+  return text + '\n\n添付画像 (' + attachments.length + '枚):\n'
+    + attachments.map((a) => a.url).join('\n');
+}
+
 // Every Drive file id this deployment's message rows reference.
 function referencedAttachmentIds() {
   const ids = new Set();
@@ -1287,37 +1364,44 @@ function checkDailyAskLimit(sheet) {
   if (todaysCount >= DAILY_ASK_LIMIT) throw new Error('daily ask limit reached');
 }
 
-function doInstinctAsk(text, kind) {
-  if (text.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
+function doInstinctAsk(text, kind, attachments) {
+  const sent = textWithAttachmentLinks(text, attachments);
+  if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   checkDailyAskLimit(sheet);
-  const ts = postToInstinct(text, '');
+  const ts = postToInstinct(sent, '');
   const now = new Date();
   const id = Utilities.getUuid();
   sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'instinct', DEFAULT_APP, normalizeKind(kind)]);
-  appendMessage(id, 1, 'out', text, now, ts);
+  appendMessage(id, 1, 'out', text, now, ts, attachments);
   syncPollingTrigger(true);
   return { ok: true, id, status: 'pending', round: 1, engine: 'instinct' };
 }
 
-function doInstinctAnswer(sheet, request, body) {
-  if (body.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('text is too long');
+function doInstinctAnswer(sheet, request, body, attachments) {
+  const sent = textWithAttachmentLinks(body, attachments);
+  if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const outTs = instinctOutTs(request.id);
-  const ts = postToInstinct(body, outTs.length ? outTs[0] : '');
+  const ts = postToInstinct(sent, outTs.length ? outTs[0] : '');
   const now = new Date();
   const round = Number(request.round || 1) + 1;
   updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
-  appendMessage(request.id, round, 'out', body, now, ts);
+  appendMessage(request.id, round, 'out', body, now, ts, attachments);
   syncPollingTrigger(true);
   return { ok: true, id: request.id, status: 'pending', round, engine: 'instinct' };
 }
 
-function doAsk(prompt, engine, model, kind) {
+function doAsk(prompt, engine, model, kind, attachmentList) {
   const text = String(prompt || '').trim();
   if (!text) throw new Error('prompt is empty');
-  if (engine === 'groq') return doGroqAsk(text, model, kind);
-  if (engine === 'instinct') return doInstinctAsk(text, kind);
-  if (text.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
+  if (engine === 'groq') {
+    if (attachmentList && attachmentList.length) throw new Error('attachments are not supported for groq');
+    return doGroqAsk(text, model, kind);
+  }
+  const attachments = resolveOutgoingAttachments(attachmentList);
+  if (engine === 'instinct') return doInstinctAsk(text, kind, attachments);
+  const wire = textWithAttachmentLinks(text, attachments);
+  if (wire.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
 
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   checkDailyAskLimit(sheet);
@@ -1325,11 +1409,11 @@ function doAsk(prompt, engine, model, kind) {
   const now = new Date();
   const id = Utilities.getUuid();
   const sent = gmailBridgeCall('bridge_send', {
-    id, round: 1, to: getMuseEmail(), subject: subjectFor(id, text), message: text,
+    id, round: 1, to: getMuseEmail(), subject: subjectFor(id, text), message: wire,
   });
   if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the request');
   sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'muse', DEFAULT_APP, normalizeKind(kind)]);
-  appendMessage(id, 1, 'out', text, now, '');
+  appendMessage(id, 1, 'out', text, now, '', attachments);
   syncPollingTrigger(true);
   return { ok: true, id, status: 'pending' };
 }
@@ -1442,14 +1526,19 @@ function doGroqAnswer(sheet, request, body, model) {
   return { ok: true, id: request.id, status: 'replied', round, engine: 'groq' };
 }
 
-function doAnswer(id, text, model) {
+function doAnswer(id, text, model, attachmentList) {
   const body = String(text || '').trim();
   if (!body) throw new Error('text is empty');
   const { sheet, request } = findRequest(id);
   if (!request) throw new Error('request not found');
-  if (engineOf(request) === 'groq') return doGroqAnswer(sheet, request, body, model);
-  if (engineOf(request) === 'instinct') return doInstinctAnswer(sheet, request, body);
-  if (body.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
+  if (engineOf(request) === 'groq') {
+    if (attachmentList && attachmentList.length) throw new Error('attachments are not supported for groq');
+    return doGroqAnswer(sheet, request, body, model);
+  }
+  const attachments = resolveOutgoingAttachments(attachmentList);
+  if (engineOf(request) === 'instinct') return doInstinctAnswer(sheet, request, body, attachments);
+  const wire = textWithAttachmentLinks(body, attachments);
+  if (wire.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const round = Number(request.round || 1) + 1;
   // The bridge replies to Muse's newest message when one exists
   // and falls back to a new addressed mail otherwise, then marks
@@ -1457,14 +1546,14 @@ function doAnswer(id, text, model) {
   const firstOut = readMessages(id).find((m) => m.direction === 'out');
   const baseSubject = firstOut ? subjectFor(id, firstOut.text) : subjectTagOf(id);
   const sent = gmailBridgeCall('bridge_reply', {
-    id, round, museEmail: getMuseEmail(), subject: 'Re: ' + baseSubject, message: body,
+    id, round, museEmail: getMuseEmail(), subject: 'Re: ' + baseSubject, message: wire,
   });
   if (!sent.ok || sent.sent !== true) {
     throw new Error(sent.error === 'thread_not_found' ? 'mail thread not found' : 'Gmail bridge could not send the answer');
   }
   const now = new Date();
   updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
-  appendMessage(id, round, 'out', body, now, '');
+  appendMessage(id, round, 'out', body, now, '', attachments);
   syncPollingTrigger(true);
   return { ok: true, id, status: 'pending', round };
 }
@@ -1993,9 +2082,10 @@ export function doPost(e) {
         return jsonOut(doGroqKey());
       }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
-      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind));
+      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind, body.attachments));
+      if (body.action === 'upload') return jsonOut(doUpload(body.name, body.contentType, body.dataBase64));
       if (body.action === 'register') return jsonOut(doRegister(body));
-      if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model));
+      if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model, body.attachments));
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
       if (body.action === 'delete') return jsonOut(doDeleteRequest(body.id));
       if (body.action === 'attachment_ids') return jsonOut(doAttachmentIds());
@@ -2050,4 +2140,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { doUpload, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
