@@ -9,6 +9,7 @@ const HOUR = 60 * 60 * 1000;
 let props;
 let sheets;
 let driveFiles;
+let chunkFolders;
 let triggers;
 let peerResponse;
 
@@ -56,6 +57,7 @@ beforeEach(() => {
   props = { API_TOKEN: TOKEN, SPREADSHEET_ID: 'dummy-sheet-id' };
   sheets = {};
   driveFiles = [];
+  chunkFolders = [];
   triggers = [];
   peerResponse = null;
   vi.useFakeTimers();
@@ -111,6 +113,14 @@ beforeEach(() => {
       return {
         hasNext: () => i < driveFiles.length,
         next: () => driveFiles[i++],
+      };
+    },
+    // API/<CHUNKS_FOLDER_NAME>/<uploadId> folders (abandoned uploads).
+    getFolders: () => {
+      let i = 0;
+      return {
+        hasNext: () => i < chunkFolders.length,
+        next: () => chunkFolders[i++],
       };
     },
   };
@@ -197,6 +207,21 @@ describe('cleanupOrphanAttachments', () => {
     expect(post({ token: TOKEN, action: 'attachment_ids' }))
       .toEqual({ ok: true, fileIds: ['file-a'] });
     expect(post({ token: 'wrong', action: 'attachment_ids' }).ok).toBe(false);
+  });
+
+  it('trashes abandoned chunk-upload folders past the grace period only', () => {
+    seedMessages([]);
+    const stale = driveFile('upload-stale', 7, 'application/octet-stream');
+    const fresh = driveFile('upload-fresh', 1, 'application/octet-stream');
+    chunkFolders = [stale, fresh];
+
+    const summary = Code.cleanupOrphanAttachments();
+
+    expect(stale.trashed).toBe(true);
+    expect(fresh.trashed).toBe(false);
+    expect(summary).toMatchObject({
+      chunkUploadsScanned: 2, chunkUploadsTrashed: 1, chunkUploadsKeptYoung: 1,
+    });
   });
 
   it('installs the sweep trigger only once, every 6 hours', () => {

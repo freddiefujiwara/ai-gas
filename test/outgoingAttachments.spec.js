@@ -12,6 +12,8 @@ let slackPosts;
 let sentMail;
 let files;
 let folder;
+let chunksFolder;
+let cacheStore;
 
 function makeSheet(name) {
   return {
@@ -33,13 +35,14 @@ function makeSheet(name) {
 
 function makeFile(id, name, type, parentId) {
   const f = {
-    id, name, type, trashed: false, sharing: null,
+    id, name, type, trashed: false, sharing: null, blob: null,
     getId() { return this.id; },
     getName() { return this.name; },
     getMimeType() { return this.type; },
     isTrashed() { return this.trashed; },
     setTrashed(v) { this.trashed = v; },
     setSharing(access, perm) { this.sharing = [access, perm]; },
+    getBlob() { const self = this; return { getBytes: () => (self.blob ? self.blob.bytes : []) }; },
     getParents() {
       const list = [{ getId: () => parentId }];
       let i = 0;
@@ -47,6 +50,37 @@ function makeFile(id, name, type, parentId) {
     },
   };
   files[id] = f;
+  return f;
+}
+
+function makeFolder(id) {
+  const f = {
+    id, trashed: false, children: {}, files: [],
+    getId() { return this.id; },
+    isTrashed() { return this.trashed; },
+    setTrashed(v) { this.trashed = v; },
+    createFile(blob) {
+      const file = makeFile(`drive-${Object.keys(files).length + 1}`, blob.name, blob.type, this.id);
+      file.blob = blob;
+      this.files.push(file);
+      return file;
+    },
+    createFolder(name) {
+      const sub = makeFolder(`${this.id}-${name}`);
+      this.children[name] = sub;
+      return sub;
+    },
+    getFoldersByName(name) {
+      const list = this.children[name] && !this.children[name].trashed ? [this.children[name]] : [];
+      let i = 0;
+      return { hasNext: () => i < list.length, next: () => list[i++] };
+    },
+    getFilesByName(name) {
+      const list = this.files.filter((x) => x.name === name && !x.trashed);
+      let i = 0;
+      return { hasNext: () => i < list.length, next: () => list[i++] };
+    },
+  };
   return f;
 }
 
@@ -65,10 +99,9 @@ beforeEach(() => {
   sentMail = [];
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-09T10:00:00Z'));
-  folder = {
-    getId: () => 'folder-ai',
-    createFile: (blob) => makeFile(`drive-${Object.keys(files).length + 1}`, blob.name, blob.type, 'folder-ai'),
-  };
+  folder = makeFolder('folder-ai');
+  chunksFolder = makeFolder('folder-ai-chunks');
+  cacheStore = new Map();
   global.ContentService = {
     createTextOutput: vi.fn((text) => {
       const out = { text, setMimeType: vi.fn(() => out) };
@@ -112,13 +145,23 @@ beforeEach(() => {
     deleteTrigger: vi.fn(),
   };
   global.LockService = { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) };
-  global.CacheService = { getScriptCache: () => ({ get: () => null, put: vi.fn() }) };
+  global.CacheService = {
+    getScriptCache: () => ({
+      get: (k) => (cacheStore.has(k) ? cacheStore.get(k) : null),
+      put: (k, v) => { cacheStore.set(k, v); },
+    }),
+  };
+  const apiFolder = makeFolder('folder-api');
+  apiFolder.children.ai = folder;
+  apiFolder.children[Code.CHUNKS_FOLDER_NAME] = chunksFolder;
   global.DriveApp = {
     Access: { ANYONE_WITH_LINK: 'ANYONE_WITH_LINK' },
     Permission: { VIEW: 'VIEW' },
-    getFoldersByName: () => ({ hasNext: () => true, next: () => ({
-      getFoldersByName: () => ({ hasNext: () => true, next: () => folder }),
-    }) }),
+    getFoldersByName: (name) => {
+      const list = name === 'API' ? [apiFolder] : [];
+      let i = 0;
+      return { hasNext: () => i < list.length, next: () => list[i++] };
+    },
     getFileById: (id) => {
       if (!files[id]) throw new Error('not found');
       return files[id];
@@ -188,10 +231,111 @@ describe('upload', () => {
     expect(files['drive-1'].sharing).toEqual(['ANYONE_WITH_LINK', 'VIEW']);
   });
 
-  it('rejects videos over 30MB', () => {
+  it('rejects videos over the 100MB cap', () => {
     global.Utilities.base64Decode = vi.fn(() => ({ length: Code.MAX_VIDEO_BYTES + 1 }));
     expect(upload({ contentType: 'video/mp4' }).ok).toBe(false);
     expect(Object.keys(files)).toHaveLength(0);
+  });
+});
+
+// Chunked video uploads (action "upload_chunk"): slices land in
+// API/ai-chunks/<uploadId>/ and the last one joins them into API/ai.
+const uploadChunk = (extra = {}) => post({
+  token: TOKEN, action: 'upload_chunk',
+  uploadId: 'dummy-upload-id-1', index: 0, total: 1,
+  name: 'clip.mp4', contentType: 'video/mp4', dataBase64: 'AAAA',
+  ...extra,
+});
+
+describe('upload_chunk', () => {
+  it('caps and chunk geometry match the 100MB / 8MiB design', () => {
+    expect(Code.MAX_VIDEO_BYTES).toBe(100 * 1024 * 1024);
+    expect(Code.MAX_VIDEO_CHUNK_BYTES).toBe(8 * 1024 * 1024);
+    expect(Code.MAX_VIDEO_CHUNKS).toBe(13);
+  });
+
+  it('assembles a single-chunk video like a plain upload', () => {
+    const res = uploadChunk();
+    // drive-1 is the slice in the chunk folder, drive-2 the joined video.
+    expect(res).toEqual({
+      ok: true,
+      attachment: { name: 'clip.mp4', url: 'https://drive.google.com/file/d/drive-2/view', fileId: 'drive-2', contentType: 'video/mp4' },
+    });
+    expect(files['drive-2'].sharing).toEqual(['ANYONE_WITH_LINK', 'VIEW']);
+    // The in-flight folder is trashed once the video exists.
+    expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
+  });
+
+  it('joins multi-chunk uploads in order and reports progress', () => {
+    const first = uploadChunk({ index: 0, total: 3, dataBase64: 'AAAA' });
+    expect(first).toEqual({ ok: true, received: 1, total: 3 });
+    expect(Object.keys(files)).toHaveLength(1); // only the slice so far
+    uploadChunk({ index: 1, total: 3, dataBase64: 'BBBB' });
+    const last = uploadChunk({ index: 2, total: 3, dataBase64: 'CCCC' });
+    expect(last.ok).toBe(true);
+    // base64Decode mock: 4 chars -> 3 bytes per slice, joined in order.
+    const saved = Object.values(files).find((f) => f.type === 'video/mp4');
+    expect(saved.blob.bytes).toHaveLength(9);
+    expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
+  });
+
+  it('rejects bad shape: id, index, count, type, empty or oversized slice', () => {
+    expect(uploadChunk({ uploadId: 'bad id!' }).ok).toBe(false);
+    expect(uploadChunk({ total: 0 }).ok).toBe(false);
+    expect(uploadChunk({ total: Code.MAX_VIDEO_CHUNKS + 1 }).ok).toBe(false);
+    expect(uploadChunk({ index: -1 }).ok).toBe(false);
+    expect(uploadChunk({ index: 1, total: 1 }).ok).toBe(false);
+    expect(uploadChunk({ contentType: 'image/png' }).ok).toBe(false);
+    expect(uploadChunk({ dataBase64: '' }).ok).toBe(false);
+    // A slice whose base64 string alone exceeds the 8MiB bound is
+    // rejected before decoding.
+    expect(uploadChunk({ dataBase64: 'A'.repeat(Math.ceil(Code.MAX_VIDEO_CHUNK_BYTES / 3) * 4 + 9) }).ok).toBe(false);
+    expect(Object.keys(files)).toHaveLength(0);
+  });
+
+  it('fails and cleans up when a slice is missing at assembly', () => {
+    uploadChunk({ index: 0, total: 2 });
+    const res = uploadChunk({ index: 1, total: 2, uploadId: 'other-upload-id' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('missing chunk');
+    // The broken upload's folder went to the trash; the healthy one stays.
+    expect(chunksFolder.children['other-upload-id'].trashed).toBe(true);
+    expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBeFalsy();
+    expect(Object.values(files).filter((f) => f.type === 'video/mp4')).toHaveLength(0);
+  });
+
+  it('fails and cleans up when the joined video exceeds the cap', () => {
+    global.Utilities.base64Decode = vi.fn(() => ({ length: Code.MAX_VIDEO_CHUNK_BYTES }));
+    for (let i = 0; i < Code.MAX_VIDEO_CHUNKS - 1; i += 1) {
+      expect(uploadChunk({ index: i, total: Code.MAX_VIDEO_CHUNKS }).ok).toBe(true);
+    }
+    const res = uploadChunk({ index: Code.MAX_VIDEO_CHUNKS - 1, total: Code.MAX_VIDEO_CHUNKS });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('too large');
+    expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
+    expect(Object.values(files).filter((f) => f.type === 'video/mp4')).toHaveLength(0);
+  });
+
+  it('answers a retried final slice with the same attachment', () => {
+    const first = uploadChunk();
+    const again = uploadChunk();
+    expect(again).toEqual(first);
+    expect(Object.values(files).filter((f) => f.type === 'video/mp4')).toHaveLength(1);
+  });
+
+  it('overwrites a re-delivered intermediate slice', () => {
+    uploadChunk({ index: 0, total: 2, dataBase64: 'AAAA' });
+    uploadChunk({ index: 0, total: 2, dataBase64: 'BBBB' });
+    const folderFiles = chunksFolder.children['dummy-upload-id-1'].files;
+    expect(folderFiles.filter((f) => !f.trashed)).toHaveLength(1);
+    expect(uploadChunk({ index: 1, total: 2, dataBase64: 'CCCC' }).ok).toBe(true);
+    const saved = Object.values(files).find((f) => f.type === 'video/mp4');
+    expect(saved.blob.bytes).toHaveLength(6); // BBBB + CCCC, not AAAA
+  });
+
+  it('requires authentication', () => {
+    const res = post({ action: 'upload_chunk', uploadId: 'dummy-upload-id-1', index: 0, total: 1, contentType: 'video/mp4', dataBase64: 'AAAA' });
+    expect(res.ok).toBe(false);
   });
 });
 
