@@ -210,6 +210,9 @@ const INSTINCT_MAX_PROMPT_LENGTH = 20000;
 const DAILY_ASK_LIMIT = 50;
 const LIST_LIMIT = 20;
 const RSS_LIMIT = 20;
+const SEARCH_QUERY_MAX = 100;
+const SEARCH_SNIPPET_BEFORE = 20;
+const SEARCH_SNIPPET_AFTER = 60;
 const RSS_DESCRIPTION_LENGTH = 600;
 const FRONT_URL = 'https://freddiefujiwara.com/ai/';
 const POLL_HANDLER = 'collectReplies';
@@ -1961,6 +1964,51 @@ function doList(app, kind) {
   return { ok: true, requests };
 }
 
+// Message-text search over one app/kind: the conversations whose
+// messages contain the query (case-insensitive, plain substring),
+// newest first, each with a snippet around the first match. Same
+// row shape as list plus snippet and matches.
+function doSearch(q, app, kind) {
+  const needle = String(q == null ? '' : q).trim().toLowerCase();
+  if (!needle) throw new Error('query is required');
+  if (needle.length > SEARCH_QUERY_MAX) throw new Error('query is too long');
+  const target = app ? String(app) : DEFAULT_APP;
+  const wanted = kind ? normalizeKind(String(kind)) : DEFAULT_KIND;
+  const firstOuts = firstOutTextById();
+  const hits = new Map();
+  readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS)).forEach((m) => {
+    const text = String(m.text || '');
+    const at = text.toLowerCase().indexOf(needle);
+    if (at < 0) return;
+    const hit = hits.get(m.id) || { matches: 0, snippet: '' };
+    hit.matches += 1;
+    if (!hit.snippet) {
+      const from = Math.max(0, at - SEARCH_SNIPPET_BEFORE);
+      hit.snippet = (from > 0 ? '…' : '') + text.slice(from, at + needle.length + SEARCH_SNIPPET_AFTER).replace(/\s+/g, ' ');
+    }
+    hits.set(m.id, hit);
+  });
+  const requests = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS))
+    .filter((r) => hits.has(r.id) && appOf(r) === target && kindOf(r, firstOuts.get(r.id)) === wanted)
+    .slice(-LIST_LIMIT)
+    .reverse()
+    .map((r) => ({
+      id: r.id,
+      title: r.title ? String(r.title) : '',
+      engine: engineOf(r),
+      app: appOf(r),
+      kind: kindOf(r, firstOuts.get(r.id)),
+      preview: previewOf(firstOuts.get(r.id) || ''),
+      status: r.status,
+      round: Number(r.round || 1),
+      created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      last_activity_at: r.last_activity_at instanceof Date ? r.last_activity_at.toISOString() : String(r.last_activity_at),
+      matches: hits.get(r.id).matches,
+      snippet: hits.get(r.id).snippet,
+    }));
+  return { ok: true, requests };
+}
+
 function doRename(id, title) {
   const name = String(title == null ? '' : title).trim();
   if (name.length > MAX_TITLE_LENGTH) throw new Error('title is too long');
@@ -2357,6 +2405,7 @@ export function doGet(e) {
     if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
     if (params.action === 'result') return jsonOut(doResult(params.id, params.app, params.collect));
     if (params.action === 'list') return jsonOut(doList(params.app, params.kind));
+    if (params.action === 'search') return jsonOut(doSearch(params.q, params.app, params.kind));
     return fail(new Error('unknown action'));
   } catch (err) {
     return fail(err);
