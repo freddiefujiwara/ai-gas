@@ -213,6 +213,7 @@ const RSS_LIMIT = 20;
 const SEARCH_QUERY_MAX = 100;
 const SEARCH_SNIPPET_BEFORE = 20;
 const SEARCH_SNIPPET_AFTER = 60;
+const RSS_UNREAD_LEGACY_HOURS = 24;
 const RSS_DESCRIPTION_LENGTH = 600;
 const FRONT_URL = 'https://freddiefujiwara.com/ai/';
 const POLL_HANDLER = 'collectReplies';
@@ -237,7 +238,7 @@ const SLACK_MCP_URL = 'https://mcp.slack.com/mcp';
 const REQUESTS_SHEET = 'requests';
 const MESSAGES_SHEET = 'messages';
 const SESSIONS_SHEET = 'sessions';
-const REQUESTS_HEADERS = ['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app', 'kind'];
+const REQUESTS_HEADERS = ['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app', 'kind', 'read_at'];
 // Conversations belong to the app that created them. The web
 // front is 'ai'; other clients name themselves in the register
 // action. Rows written before the app column existed read back
@@ -546,6 +547,16 @@ function ensureRequestsKindColumn(sheet) {
   sheet.getRange(1, headerRow.length + 1).setValue('kind');
 }
 
+// Requests created before the read_at column existed (when the
+// owner last opened the conversation, for the RSS unread filter).
+function ensureRequestsReadAtColumn(sheet) {
+  const values = sheet.getDataRange().getValues();
+  if (!values || values.length === 0) return;
+  const headerRow = values[0] || [];
+  if (headerRow.indexOf('read_at') >= 0) return;
+  sheet.getRange(1, headerRow.length + 1).setValue('read_at');
+}
+
 function getSheet(name, headers) {
   const ss = getSpreadsheet();
   let sheet = ss.getSheetByName(name);
@@ -558,6 +569,7 @@ function getSheet(name, headers) {
     ensureRequestsEngineColumn(sheet);
     ensureRequestsAppColumn(sheet);
     ensureRequestsKindColumn(sheet);
+    ensureRequestsReadAtColumn(sheet);
   }
   if (name === MESSAGES_SHEET) ensureMessagesAttachmentsColumn(sheet);
   return sheet;
@@ -2019,6 +2031,17 @@ function doRename(id, title) {
   return { ok: true, id: request.id, title: name };
 }
 
+// The owner opened the conversation: its replies up to now are read.
+// The RSS feed stops listing Instinct replies once they are read.
+// Not activity: last_activity_at is left untouched.
+function doMarkRead(id) {
+  const { sheet, request } = findRequest(id);
+  if (!request) throw new Error('request not found');
+  const at = new Date().toISOString();
+  updateRequest(sheet, request, { read_at: at });
+  return { ok: true, id: request.id, read_at: at };
+}
+
 function doDeleteRequest(id) {
   const { sheet, request } = findRequest(id);
   if (!request) throw new Error('request not found');
@@ -2114,17 +2137,28 @@ function doRss() {
   const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   const rows = readRows(sheet);
   const names = rssNameById();
-  const nonClaudeIds = new Set(
-    readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS))
-      .filter((r) => engineOf(r) !== 'muse')
-      .map((r) => r.id),
+  const requestRows = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS));
+  const groqIds = new Set(requestRows.filter((r) => engineOf(r) === 'groq').map((r) => r.id));
+  // Instinct replies are listed only while unread: newer than the
+  // moment the owner last opened the conversation (read_at). A
+  // conversation with no read_at yet (older than the column) lists
+  // only the last RSS_UNREAD_LEGACY_HOURS hours, so the first deploy
+  // does not flood the feed.
+  const instinctReadAt = new Map(
+    requestRows.filter((r) => engineOf(r) === 'instinct').map((r) => [r.id, r.read_at ? new Date(r.read_at).getTime() : null]),
   );
+  const legacyFrom = Date.now() - RSS_UNREAD_LEGACY_HOURS * 3600 * 1000;
+  const isUnreadInstinct = (m) => {
+    const readAt = instinctReadAt.get(m.id);
+    const t = (m.at instanceof Date ? m.at : new Date(m.at)).getTime();
+    return t > (readAt == null || Number.isNaN(readAt) ? legacyFrom : readAt);
+  };
   const firstOutById = new Map();
   rows.forEach((m) => {
     if (m.direction === 'out' && !firstOutById.has(m.id)) firstOutById.set(m.id, String(m.text || ''));
   });
   const items = rows
-    .filter((m) => m.direction === 'in' && !nonClaudeIds.has(m.id))
+    .filter((m) => m.direction === 'in' && !groqIds.has(m.id) && (!instinctReadAt.has(m.id) || isUnreadInstinct(m)))
     .map((m) => {
       const at = m.at instanceof Date ? m.at : new Date(m.at);
       const name = names.get(m.id) || previewOf(firstOutById.get(m.id) || '');
@@ -2459,6 +2493,7 @@ export function doPost(e) {
       if (body.action === 'register') return jsonOut(doRegister(body));
       if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model, body.attachments));
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
+      if (body.action === 'mark_read') return jsonOut(doMarkRead(body.id));
       if (body.action === 'delete') return jsonOut(doDeleteRequest(body.id));
       if (body.action === 'attachment_ids') return jsonOut(doAttachmentIds());
       return fail(new Error('unknown action'));
