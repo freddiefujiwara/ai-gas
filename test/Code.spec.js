@@ -857,3 +857,51 @@ describe('reply RSS feed', () => {
     expect(out.text).not.toContain('あ'.repeat(51));
   });
 });
+
+describe('rss: Instinct replies only while unread', () => {
+  const rss = () => Code.doGet({ parameter: { action: 'rss', token: 'rss-dummy' } }).text;
+  const addInstinct = (id, readAt) => {
+    get({ token: TOKEN, action: 'list' });
+    sheets['requests'].appendRow([id, '2026-11-25T00:00:00.000Z', 'replied', 1, '2026-11-25T00:00:00.000Z', '', 'instinct', 'ai', 'chat', readAt]);
+    sheets['messages'].appendRow([id, 1, 'out', 'Dummy instinct prompt', '2026-11-25T00:00:00.000Z', '']);
+  };
+
+  it('lists an Instinct reply newer than read_at and hides it after mark_read', () => {
+    props.RSS_TOKEN = 'rss-dummy';
+    addInstinct('inst-1', '2026-11-25T00:30:00.000Z');
+    sheets['messages'].appendRow(['inst-1', 1, 'in', 'Dummy unread instinct reply', '2026-11-25T01:00:00.000Z', 'msg-i1']);
+    expect(rss()).toContain('Dummy unread instinct reply');
+    vi.setSystemTime(new Date('2026-11-25T05:00:00Z'));
+    const res = post({ token: TOKEN, action: 'mark_read', id: 'inst-1' });
+    expect(res.ok).toBe(true);
+    expect(rss()).not.toContain('Dummy unread instinct reply');
+  });
+
+  it('hides a reply older than read_at, and shows a newer one again', () => {
+    props.RSS_TOKEN = 'rss-dummy';
+    addInstinct('inst-2', '2026-11-25T02:00:00.000Z');
+    sheets['messages'].appendRow(['inst-2', 1, 'in', 'Dummy already read', '2026-11-25T01:00:00.000Z', 'msg-i2']);
+    expect(rss()).not.toContain('Dummy already read');
+    sheets['messages'].appendRow(['inst-2', 2, 'in', 'Dummy new after read', '2026-11-25T03:00:00.000Z', 'msg-i3']);
+    expect(rss()).toContain('Dummy new after read');
+  });
+
+  it('without read_at, lists only replies from the last 24 hours', () => {
+    props.RSS_TOKEN = 'rss-dummy';
+    addInstinct('inst-3', '');
+    sheets['messages'].appendRow(['inst-3', 1, 'in', 'Dummy old legacy reply', '2026-11-20T01:00:00.000Z', 'msg-i4']);
+    sheets['messages'].appendRow(['inst-3', 2, 'in', 'Dummy fresh legacy reply', new Date().toISOString(), 'msg-i5']);
+    const text = rss();
+    expect(text).not.toContain('Dummy old legacy reply');
+    expect(text).toContain('Dummy fresh legacy reply');
+  });
+
+  it('keeps Muse replies listed as before and rejects an unknown id', () => {
+    props.RSS_TOKEN = 'rss-dummy';
+    const asked = post({ token: TOKEN, action: 'ask', prompt: 'Dummy muse prompt' });
+    sheets['messages'].appendRow([asked.id, 1, 'in', 'Dummy muse reply', '2026-11-25T01:00:00.000Z', 'msg-m1']);
+    post({ token: TOKEN, action: 'mark_read', id: asked.id });
+    expect(rss()).toContain('Dummy muse reply');
+    expect(post({ token: TOKEN, action: 'mark_read', id: 'missing' }).ok).toBe(false);
+  });
+});
