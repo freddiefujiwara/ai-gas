@@ -215,6 +215,24 @@ describe('instinct conversations through the ask/answer API', () => {
     expect(list.requests[0].engine).toBe('instinct');
   });
 
+  it('accepts up to 20000 characters for instinct ask and answer, and rejects more', () => {
+    const long = 'あ'.repeat(20000);
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: long });
+    expect(res.ok).toBe(true);
+    expect(slackPosts[0].text).toHaveLength(20000);
+    const ans = post({ token: TOKEN, action: 'answer', id: res.id, text: long });
+    expect(ans.ok).toBe(true);
+    expect(slackPosts).toHaveLength(2);
+    expect(post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: long + 'x' }).error).toMatch(/too long/);
+    expect(post({ token: TOKEN, action: 'answer', id: res.id, text: long + 'x' }).error).toMatch(/too long/);
+    expect(slackPosts).toHaveLength(2);
+  });
+
+  it('keeps the Muse limit at 4000 characters', () => {
+    expect(Code.MAX_PROMPT_LENGTH).toBe(4000);
+    expect(Code.INSTINCT_MAX_PROMPT_LENGTH).toBe(20000);
+  });
+
   it('collects thread replies, including the answer after an acknowledgement', () => {
     const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
     threadMessages.push({ ts: '1700000010.000002', user: 'UINSTINCT', text: 'checking' });
