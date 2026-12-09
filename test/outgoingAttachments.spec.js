@@ -14,6 +14,7 @@ let files;
 let folder;
 let chunksFolder;
 let cacheStore;
+let driveRelay;
 
 function makeSheet(name) {
   return {
@@ -42,6 +43,7 @@ function makeFile(id, name, type, parentId) {
     isTrashed() { return this.trashed; },
     setTrashed(v) { this.trashed = v; },
     setSharing(access, perm) { this.sharing = [access, perm]; },
+    getSize() { return this.blob ? this.blob.bytes.length : 0; },
     getBlob() { const self = this; return { getBytes: () => (self.blob ? self.blob.bytes : []) }; },
     getParents() {
       const list = [{ getId: () => parentId }];
@@ -137,7 +139,23 @@ beforeEach(() => {
     create: vi.fn(() => ({ getId: () => 'created-id', getUrl: () => 'https://example.invalid/sheet' })),
   };
   global.GmailApp = { sendEmail: vi.fn(), search: vi.fn(() => []) };
+  // Fake Drive resumable-upload session for assembleChunkedVideo:
+  // records the PUT ranges and payloads, answers the status probe,
+  // and can be told to fail the next slice PUT once.
+  driveRelay = {
+    sessionUri: 'https://upload.example.invalid/session-1',
+    total: 0,
+    meta: null,
+    received: 0,
+    puts: [],
+    probes: 0,
+    failStart: 0,
+    failNextPut: null, // 'network' | 'network-after-write' | HTTP code
+    probeRangeOverride: null,
+    fileId: null,
+  };
   global.ScriptApp = {
+    getOAuthToken: vi.fn(() => 'dummy-oauth-token'),
     getProjectTriggers: vi.fn(() => []),
     newTrigger: vi.fn(() => ({
       timeBased: () => ({ everyMinutes: () => ({ create: () => ({}) }) }),
@@ -169,6 +187,60 @@ beforeEach(() => {
   };
   global.UrlFetchApp = {
     fetch: vi.fn((url, options) => {
+      const relayResponse = (code, body, headers) => ({
+        getResponseCode: () => code,
+        getContentText: () => (body === undefined ? '' : body),
+        getHeaders: () => headers || {},
+      });
+      if (url === Code.DRIVE_RESUMABLE_URL) {
+        if (driveRelay.failStart) return relayResponse(driveRelay.failStart, 'error');
+        driveRelay.meta = JSON.parse(options.payload);
+        driveRelay.total = Number(options.headers['X-Upload-Content-Length']);
+        return relayResponse(200, '', { Location: driveRelay.sessionUri });
+      }
+      if (url === driveRelay.sessionUri) {
+        const range = options.headers['Content-Range'];
+        const probe = /^bytes \*\/(\d+)$/.exec(range);
+        if (probe) {
+          driveRelay.probes += 1;
+          if (driveRelay.received >= driveRelay.total) {
+            return relayResponse(201, JSON.stringify({ id: driveRelay.fileId }));
+          }
+          if (driveRelay.probeRangeOverride) return relayResponse(308, '', { Range: driveRelay.probeRangeOverride });
+          const headers = driveRelay.received > 0 ? { Range: 'bytes=0-' + (driveRelay.received - 1) } : {};
+          return relayResponse(308, '', headers);
+        }
+        const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(range);
+        const startB = Number(m[1]);
+        const endB = Number(m[2]);
+        const totalB = Number(m[3]);
+        if (driveRelay.failNextPut) {
+          const mode = driveRelay.failNextPut;
+          driveRelay.failNextPut = null;
+          if (mode === 'network') throw new Error('dummy network failure');
+          if (mode === 'network-after-write') {
+            // The bytes landed (and the file may exist) but the
+            // response was lost.
+            driveRelay.received += options.payload.length;
+            driveRelay.puts.push({ range, bytesLength: options.payload.length });
+            if (endB === totalB - 1) {
+              const f = makeFile(`drive-${Object.keys(files).length + 1}`, driveRelay.meta.name, driveRelay.meta.mimeType, 'folder-ai');
+              driveRelay.fileId = f.id;
+            }
+            throw new Error('dummy network failure');
+          }
+          return relayResponse(mode, 'error');
+        }
+        if (startB !== driveRelay.received) return relayResponse(400, 'bad range');
+        driveRelay.received += options.payload.length;
+        driveRelay.puts.push({ range, bytesLength: options.payload.length });
+        if (endB === totalB - 1) {
+          const f = makeFile(`drive-${Object.keys(files).length + 1}`, driveRelay.meta.name, driveRelay.meta.mimeType, 'folder-ai');
+          driveRelay.fileId = f.id;
+          return relayResponse(201, JSON.stringify({ id: f.id }));
+        }
+        return relayResponse(308, '', {});
+      }
       if (url === 'https://mcp.slack.com/mcp') {
         const args = JSON.parse(options.payload).params.arguments;
         const ts = `170000000${slackPosts.length + 1}.000001`;
@@ -266,16 +338,22 @@ describe('upload_chunk', () => {
     expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
   });
 
-  it('joins multi-chunk uploads in order and reports progress', () => {
+  it('relays multi-chunk uploads to Drive in order and reports progress', () => {
     const first = uploadChunk({ index: 0, total: 3, dataBase64: 'AAAA' });
     expect(first).toEqual({ ok: true, received: 1, total: 3 });
     expect(Object.keys(files)).toHaveLength(1); // only the slice so far
     uploadChunk({ index: 1, total: 3, dataBase64: 'BBBB' });
     const last = uploadChunk({ index: 2, total: 3, dataBase64: 'CCCC' });
     expect(last.ok).toBe(true);
-    // base64Decode mock: 4 chars -> 3 bytes per slice, joined in order.
+    // base64Decode mock: 4 chars -> 3 bytes per slice. The slices were
+    // PUT to the resumable session in order, one at a time.
+    expect(driveRelay.puts.map((p) => p.range)).toEqual([
+      'bytes 0-2/9', 'bytes 3-5/9', 'bytes 6-8/9',
+    ]);
+    expect(driveRelay.received).toBe(9);
+    expect(driveRelay.meta).toEqual({ name: 'clip.mp4', mimeType: 'video/mp4', parents: ['folder-ai'] });
     const saved = Object.values(files).find((f) => f.type === 'video/mp4');
-    expect(saved.blob.bytes).toHaveLength(9);
+    expect(saved.getParents().next().getId()).toBe('folder-ai');
     expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
   });
 
@@ -329,13 +407,62 @@ describe('upload_chunk', () => {
     const folderFiles = chunksFolder.children['dummy-upload-id-1'].files;
     expect(folderFiles.filter((f) => !f.trashed)).toHaveLength(1);
     expect(uploadChunk({ index: 1, total: 2, dataBase64: 'CCCC' }).ok).toBe(true);
-    const saved = Object.values(files).find((f) => f.type === 'video/mp4');
-    expect(saved.blob.bytes).toHaveLength(6); // BBBB + CCCC, not AAAA
+    expect(driveRelay.received).toBe(6); // BBBB + CCCC, not AAAA
   });
 
   it('requires authentication', () => {
     const res = post({ action: 'upload_chunk', uploadId: 'dummy-upload-id-1', index: 0, total: 1, contentType: 'video/mp4', dataBase64: 'AAAA' });
     expect(res.ok).toBe(false);
+  });
+
+  it('fails and cleans up when Drive rejects the upload session', () => {
+    driveRelay.failStart = 403;
+    const res = uploadChunk();
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('video assembly failed (start): HTTP 403');
+    expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
+    expect(Object.values(files).filter((f) => f.type === 'video/mp4')).toHaveLength(0);
+  });
+
+  it('resends a slice once after a transient PUT failure, guided by the probe', () => {
+    uploadChunk({ index: 0, total: 2, dataBase64: 'AAAA' });
+    driveRelay.failNextPut = 500;
+    const res = uploadChunk({ index: 1, total: 2, dataBase64: 'CCCC' });
+    expect(res.ok).toBe(true);
+    expect(driveRelay.probes).toBe(1);
+    // The failed PUT recorded nothing, so each byte was sent once.
+    expect(driveRelay.received).toBe(6);
+    expect(driveRelay.puts.map((p) => p.range)).toEqual(['bytes 0-2/6', 'bytes 3-5/6']);
+  });
+
+  it('adopts the finished file when the final PUT response was lost', () => {
+    driveRelay.failNextPut = 'network-after-write';
+    const res = uploadChunk();
+    expect(res.ok).toBe(true);
+    expect(res.attachment.fileId).toBe(driveRelay.fileId);
+    expect(driveRelay.probes).toBe(1);
+    // No resend happened: the bytes were written exactly once.
+    expect(driveRelay.received).toBe(3);
+    expect(driveRelay.puts).toHaveLength(1);
+  });
+
+  it('fails and cleans up when the session is out of sync after a transient error', () => {
+    uploadChunk({ index: 0, total: 2, dataBase64: 'AAAA' });
+    driveRelay.failNextPut = 500;
+    driveRelay.probeRangeOverride = 'bytes=0-99';
+    const res = uploadChunk({ index: 1, total: 2, dataBase64: 'CCCC' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('session out of sync');
+    expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
+    expect(Object.values(files).filter((f) => f.type === 'video/mp4')).toHaveLength(0);
+  });
+
+  it('fails and cleans up on a hard 4xx during a slice PUT', () => {
+    driveRelay.failNextPut = 416;
+    const res = uploadChunk();
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain('video assembly failed (chunk 0): HTTP 416');
+    expect(chunksFolder.children['dummy-upload-id-1'].trashed).toBe(true);
   });
 });
 
