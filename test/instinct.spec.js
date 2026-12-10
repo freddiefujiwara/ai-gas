@@ -173,6 +173,9 @@ beforeEach(() => {
         }
         return reply({ ok: true, messages: threadMessages });
       }
+      if (url === 'https://slack.com/api/auth.test') {
+        return reply({ ok: true, user_id: 'UOWNER' });
+      }
       if (url.startsWith('https://files.slack.com/')) {
         slackFileFetches.push({ url, headers: options.headers });
         if (slackFileResponse) return slackFileResponse;
@@ -263,6 +266,36 @@ describe('instinct conversations through the ask/answer API', () => {
     ]);
   });
 
+  it('never collects a message the owner typed in Slack as a reply', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    // The owner answers in the Slack thread itself (not from /ai),
+    // so this ts is none of the outgoing ones.
+    threadMessages.push({ ts: '1700000010.000009', user: 'UOWNER', text: 'typed in slack' });
+    Code.collectReplies();
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.status).toBe('pending');
+    expect(detail.messages.map((m) => m.direction)).toEqual(['out']);
+    // The owner id comes from auth.test once and is then cached in
+    // the script properties.
+    expect(props.SLACK_OWNER_USER_ID).toBe('UOWNER');
+    const authCalls = global.UrlFetchApp.fetch.mock.calls
+      .filter((c) => c[0] === 'https://slack.com/api/auth.test');
+    expect(authCalls).toHaveLength(1);
+
+    // A real instinct reply in the same thread is still collected.
+    threadMessages.push({ ts: '1700000020.000009', user: 'UINSTINCT', text: 'real answer' });
+    Code.collectReplies();
+    const after = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(after.messages.map((m) => [m.direction, m.text])).toEqual([
+      ['out', 'please check'],
+      ['in', 'real answer'],
+    ]);
+    // Still no second auth.test: the cached owner id was reused.
+    expect(global.UrlFetchApp.fetch.mock.calls
+      .filter((c) => c[0] === 'https://slack.com/api/auth.test')).toHaveLength(1);
+  });
+
+
   it('collects on result read even without the polling trigger', () => {
     const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
     threadMessages.push({ ts: '1700000010.000002', user: 'UINSTINCT', text: 'the answer' });
@@ -349,6 +382,12 @@ describe('instinct conversations through the ask/answer API', () => {
 
   it('reads the ts from a server-sent-events MCP response', () => {
     global.UrlFetchApp.fetch = vi.fn((url) => {
+      if (url === 'https://slack.com/api/auth.test') {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: true, user_id: 'UOWNER' }),
+        };
+      }
       if (url === 'https://slack.com/api/conversations.replies') {
         return {
           getResponseCode: () => 200,
@@ -504,54 +543,63 @@ describe('instinct conversations through the ask/answer API', () => {
   });
 });
 
-describe('the replied collection window', () => {
-  it('collects late answers for 24h, throttled to every 10 minutes after 15', () => {
-    const cache = {};
-    global.CacheService = {
-      getScriptCache: () => ({
-        get: (k) => (k in cache ? cache[k] : null),
-        put: (k, v) => { cache[k] = String(v); },
-      }),
-    };
-    const repliesCalls = () => global.UrlFetchApp.fetch.mock.calls
-      .filter((c) => c[0] === 'https://slack.com/api/conversations.replies').length;
-
+  it('fails closed when the owner identity check fails, then retries', () => {
     const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
     threadMessages.push({ ts: '1796724000.000002', user: 'UINSTINCT', text: 'ack' });
+    const realFetch = global.UrlFetchApp.fetch;
+    global.UrlFetchApp.fetch = vi.fn((url, ...rest) => {
+      if (url === 'https://slack.com/api/auth.test') {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: false, error: 'invalid_auth' }),
+        };
+      }
+      return realFetch(url, ...rest);
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // Without a verified owner id nothing is collected: the owner's
+    // own posts cannot be told apart from real replies.
+    expect(() => Code.collectReplies()).not.toThrow();
+    expect(get({ token: TOKEN, action: 'result', id: res.id, collect: '0' }).status).toBe('pending');
+    expect(sheets.messages.rows.filter((r) => r[0] === res.id && r[2] === 'in')).toHaveLength(0);
+    expect(errSpy).toHaveBeenCalled();
+    // auth.test recovers: the next pass collects the waiting reply.
+    global.UrlFetchApp.fetch = realFetch;
+    errSpy.mockRestore();
     Code.collectReplies();
-    expect(get({ token: TOKEN, action: 'result', id: res.id, collect: '0' }).status).toBe('replied');
-
-    // 20 minutes after the last activity the old code had already
-    // stopped collecting; now a first warm pass still runs.
-    vi.setSystemTime(new Date('2026-12-08T10:20:00Z'));
-    const before = repliesCalls();
-    Code.collectReplies();
-    expect(repliesCalls()).toBe(before + 1);
-
-    // A warm pass 5 minutes later is throttled: no Slack call.
-    vi.setSystemTime(new Date('2026-12-08T10:25:00Z'));
-    Code.collectReplies();
-    expect(repliesCalls()).toBe(before + 1);
-
-    // 10 minutes after the last warm collection the next pass runs
-    // again and picks up the late answer.
-    vi.setSystemTime(new Date('2026-12-08T10:31:00Z'));
-    threadMessages.push({ ts: '1796725860.000002', user: 'UINSTINCT', text: 'late answer' });
-    Code.collectReplies();
-    expect(repliesCalls()).toBe(before + 2);
     const detail = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
-    expect(detail.messages.map((m) => m.text)).toEqual(['please check', 'ack', 'late answer']);
-
-    // 24 hours after the last activity collection stops for good.
-    vi.setSystemTime(new Date('2026-12-09T11:00:00Z'));
-    threadMessages.push({ ts: '1796814000.000002', user: 'UINSTINCT', text: 'too late' });
-    Code.collectReplies();
-    expect(repliesCalls()).toBe(before + 2);
-    const final = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
-    expect(final.messages.map((m) => m.text)).toEqual(['please check', 'ack', 'late answer']);
+    expect(detail.status).toBe('replied');
+    expect(detail.messages.map((m) => m.text)).toEqual(['please check', 'ack']);
   });
 
-});
+  it('fails closed when the owner identity check fails, then retries', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({ ts: '1796724000.000002', user: 'UINSTINCT', text: 'ack' });
+    const realFetch = global.UrlFetchApp.fetch;
+    global.UrlFetchApp.fetch = vi.fn((url, ...rest) => {
+      if (url === 'https://slack.com/api/auth.test') {
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: false, error: 'invalid_auth' }),
+        };
+      }
+      return realFetch(url, ...rest);
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // Without a verified owner id nothing is collected: the owner's
+    // own posts cannot be told apart from real replies.
+    expect(() => Code.collectReplies()).not.toThrow();
+    expect(get({ token: TOKEN, action: 'result', id: res.id, collect: '0' }).status).toBe('pending');
+    expect(sheets.messages.rows.filter((r) => r[0] === res.id && r[2] === 'in')).toHaveLength(0);
+    expect(errSpy).toHaveBeenCalled();
+    // auth.test recovers: the next pass collects the waiting reply.
+    global.UrlFetchApp.fetch = realFetch;
+    errSpy.mockRestore();
+    Code.collectReplies();
+    const detail = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(detail.status).toBe('replied');
+    expect(detail.messages.map((m) => m.text)).toEqual(['please check', 'ack']);
+  });
 
 describe('collection resilience and fewer sheet reads', () => {
   it('keeps collecting other requests when one request fails', () => {
@@ -639,3 +687,51 @@ describe('collection resilience and fewer sheet reads', () => {
   });
 });
 
+describe('the replied collection window', () => {
+  it('collects late answers for 24h, throttled to every 10 minutes after 15', () => {
+    const cache = {};
+    global.CacheService = {
+      getScriptCache: () => ({
+        get: (k) => (k in cache ? cache[k] : null),
+        put: (k, v) => { cache[k] = String(v); },
+      }),
+    };
+    const repliesCalls = () => global.UrlFetchApp.fetch.mock.calls
+      .filter((c) => c[0] === 'https://slack.com/api/conversations.replies').length;
+
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({ ts: '1796724000.000002', user: 'UINSTINCT', text: 'ack' });
+    Code.collectReplies();
+    expect(get({ token: TOKEN, action: 'result', id: res.id, collect: '0' }).status).toBe('replied');
+
+    // 20 minutes after the last activity the old code had already
+    // stopped collecting; now a first warm pass still runs.
+    vi.setSystemTime(new Date('2026-12-08T10:20:00Z'));
+    const before = repliesCalls();
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 1);
+
+    // A warm pass 5 minutes later is throttled: no Slack call.
+    vi.setSystemTime(new Date('2026-12-08T10:25:00Z'));
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 1);
+
+    // 10 minutes after the last warm collection the next pass runs
+    // again and picks up the late answer.
+    vi.setSystemTime(new Date('2026-12-08T10:31:00Z'));
+    threadMessages.push({ ts: '1796725860.000002', user: 'UINSTINCT', text: 'late answer' });
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 2);
+    const detail = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(detail.messages.map((m) => m.text)).toEqual(['please check', 'ack', 'late answer']);
+
+    // 24 hours after the last activity collection stops for good.
+    vi.setSystemTime(new Date('2026-12-09T11:00:00Z'));
+    threadMessages.push({ ts: '1796814000.000002', user: 'UINSTINCT', text: 'too late' });
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 2);
+    const final = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(final.messages.map((m) => m.text)).toEqual(['please check', 'ack', 'late answer']);
+  });
+
+});
