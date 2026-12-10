@@ -230,9 +230,16 @@ const ORPHAN_CLEANUP_MAX_PER_RUN = 500;
 const ORPHAN_GRACE_HOURS = 6;
 const ORPHAN_CLEANUP_INTERVAL_HOURS = 6;
 // instinct often posts a short acknowledgement before the real
-// answer, so a replied instinct request keeps being collected for
-// this long after its last activity; result also collects on read.
+// answer, so a replied instinct request keeps being collected after
+// its last activity: every pass for INSTINCT_COLLECT_MINUTES, then —
+// because a long-running answer can land much later — once every
+// INSTINCT_WARM_COLLECT_EVERY_MINUTES until INSTINCT_COLLECT_HOURS,
+// the horizon timed-out requests already had. The throttled tail
+// keeps the 1-minute trigger's Slack calls bounded; result also
+// collects on read.
 const INSTINCT_COLLECT_MINUTES = 15;
+const INSTINCT_COLLECT_HOURS = 24;
+const INSTINCT_WARM_COLLECT_EVERY_MINUTES = 10;
 const SLACK_API_BASE = 'https://slack.com/api/';
 const SLACK_MCP_URL = 'https://mcp.slack.com/mcp';
 const REQUESTS_SHEET = 'requests';
@@ -1363,9 +1370,32 @@ function isCollectableRequest(request, now) {
   // instinct may post an acknowledgement first and the answer
   // minutes later, so replied is not the end of collection.
   if (request.status === 'replied' && engineOf(request) === 'instinct') {
-    return ageMs <= INSTINCT_COLLECT_MINUTES * 60 * 1000;
+    return ageMs <= INSTINCT_COLLECT_HOURS * 60 * 60 * 1000;
   }
   return false;
+}
+
+// A replied instinct request is past its every-pass window once its
+// last activity is older than INSTINCT_COLLECT_MINUTES.
+function isWarmInstinctRequest(request, now) {
+  if (request.status !== 'replied' || engineOf(request) !== 'instinct') return false;
+  const last = request.last_activity_at instanceof Date
+    ? request.last_activity_at
+    : new Date(request.last_activity_at);
+  return now.getTime() - last.getTime() > INSTINCT_COLLECT_MINUTES * 60 * 1000;
+}
+
+// A warm request collects at most once every
+// INSTINCT_WARM_COLLECT_EVERY_MINUTES. The last collection time lives
+// in the script cache (never in the sheet); a cache miss simply means
+// "collect now".
+function warmCollectDue(id, now) {
+  const last = Number(CacheService.getScriptCache().get('instinct_collect:' + id) || 0);
+  return !last || now.getTime() - last >= INSTINCT_WARM_COLLECT_EVERY_MINUTES * 60 * 1000;
+}
+
+function noteInstinctCollected(id, now) {
+  CacheService.getScriptCache().put('instinct_collect:' + id, String(now.getTime()), 21600);
 }
 
 function hasCollectableRequests() {
@@ -1683,6 +1713,7 @@ function collectInstinctOnRead(id) {
     if (!request || engineOf(request) !== 'instinct') return null;
     const messageRows = loadMessageRows();
     const seen = collectedMsgIds(id, messageRows);
+    noteInstinctCollected(id, new Date());
     if (collectInstinctReplies(request, seen, messageRows)) {
       const now = new Date().toISOString();
       updateRequest(sheet, request, {
@@ -2238,7 +2269,13 @@ export function collectReplies() {
       const seen = collectedMsgIds(request.id, messageRows);
       let gotReply = false;
       if (engineOf(request) === 'instinct') {
-        gotReply = collectInstinctReplies(request, seen, messageRows);
+        // Past the every-pass window a replied request collects only
+        // once every INSTINCT_WARM_COLLECT_EVERY_MINUTES; it stays
+        // collectable, so the trigger bookkeeping below still runs.
+        if (!isWarmInstinctRequest(request, now) || warmCollectDue(request.id, now)) {
+          gotReply = collectInstinctReplies(request, seen, messageRows);
+          noteInstinctCollected(request.id, now);
+        }
       } else {
       const result = gmailBridgeCall('bridge_replies', {
         id: request.id, round: Number(request.round || 1), museEmail: getMuseEmail(), seen: [...seen],
@@ -2583,4 +2620,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };

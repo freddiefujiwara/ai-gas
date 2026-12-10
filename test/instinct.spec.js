@@ -700,3 +700,51 @@ describe('collection resilience and fewer sheet reads', () => {
   });
 });
 
+describe('the replied collection window', () => {
+  it('collects late answers for 24h, throttled to every 10 minutes after 15', () => {
+    const cache = {};
+    global.CacheService = {
+      getScriptCache: () => ({
+        get: (k) => (k in cache ? cache[k] : null),
+        put: (k, v) => { cache[k] = String(v); },
+      }),
+    };
+    const repliesCalls = () => global.UrlFetchApp.fetch.mock.calls
+      .filter((c) => c[0] === 'https://slack.com/api/conversations.replies').length;
+
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({ ts: '1796724000.000002', user: 'UINSTINCT', text: 'ack' });
+    Code.collectReplies();
+    expect(get({ token: TOKEN, action: 'result', id: res.id, collect: '0' }).status).toBe('replied');
+
+    // 20 minutes after the last activity the old code had already
+    // stopped collecting; now a first warm pass still runs.
+    vi.setSystemTime(new Date('2026-12-08T10:20:00Z'));
+    const before = repliesCalls();
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 1);
+
+    // A warm pass 5 minutes later is throttled: no Slack call.
+    vi.setSystemTime(new Date('2026-12-08T10:25:00Z'));
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 1);
+
+    // 10 minutes after the last warm collection the next pass runs
+    // again and picks up the late answer.
+    vi.setSystemTime(new Date('2026-12-08T10:31:00Z'));
+    threadMessages.push({ ts: '1796725860.000002', user: 'UINSTINCT', text: 'late answer' });
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 2);
+    const detail = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(detail.messages.map((m) => m.text)).toEqual(['please check', 'ack', 'late answer']);
+
+    // 24 hours after the last activity collection stops for good.
+    vi.setSystemTime(new Date('2026-12-09T11:00:00Z'));
+    threadMessages.push({ ts: '1796814000.000002', user: 'UINSTINCT', text: 'too late' });
+    Code.collectReplies();
+    expect(repliesCalls()).toBe(before + 2);
+    const final = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(final.messages.map((m) => m.text)).toEqual(['please check', 'ack', 'late answer']);
+  });
+
+});
