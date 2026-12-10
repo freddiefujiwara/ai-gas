@@ -2085,6 +2085,19 @@ function rfc822(date) {
   );
 }
 
+// The front end's last title fallback (chat.js formatDateTime):
+// "2026/11/25 5:47" in the owner's local time. Fixed to JST here so
+// the RSS title matches what the screen shows regardless of the
+// script's locale.
+function rssDateTitle(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return '会話';
+  const jst = new Date(d.getTime() + 9 * 60 * 60 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  return jst.getUTCFullYear() + '/' + (jst.getUTCMonth() + 1) + '/' + jst.getUTCDate() +
+    ' ' + jst.getUTCHours() + ':' + pad(jst.getUTCMinutes());
+}
+
 function buildRssXml(items) {
   const body = items.map((item) => [
     '    <item>',
@@ -2113,31 +2126,21 @@ function threadUrl(id) {
   return FRONT_URL + id;
 }
 
-// The conversation's display name, resolved the same way the /ai
-// front end resolves its titles: the rename title when one is set,
-// else the first outgoing line. Returns '' when neither exists (the
-// request row may already be gone while messages remain).
-function rssNameById() {
-  const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
-  const map = new Map();
-  readRows(sheet).forEach((r) => {
-    const name = r.title ? String(r.title).trim() : '';
-    if (name) map.set(r.id, name);
-  });
-  return map;
-}
-
-// One item per collected reply, newest first. The title names the
-// conversation that was answered (its rename title when set, else
-// the request that started it, cut to the front end's 50-char
-// preview length), and each item links to that conversation's own
-// /ai/<id> URL so the reader can jump straight to the thread.
+// One item per collected reply, newest first, for conversations the
+// /ai front end can still show (their request row exists; a reply
+// whose request row is gone belongs to no on-screen thread and is
+// not listed). The title is resolved exactly the way the front
+// end's displayTitle resolves it — the rename title when set, else
+// the first outgoing line's preview, else the conversation's
+// created date — so the feed names match the screen. Each item
+// links to that conversation's own /ai/<id> URL so the reader can
+// jump straight to the thread.
 // Groq conversations are excluded: this feed is for Muse's replies.
 function doRss() {
   const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   const rows = readRows(sheet);
-  const names = rssNameById();
   const requestRows = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS));
+  const requestsById = new Map(requestRows.map((r) => [r.id, r]));
   const groqIds = new Set(requestRows.filter((r) => engineOf(r) === 'groq').map((r) => r.id));
   // Instinct replies are listed only while unread: newer than the
   // moment the owner last opened the conversation (read_at). A
@@ -2158,17 +2161,18 @@ function doRss() {
     if (m.direction === 'out' && !firstOutById.has(m.id)) firstOutById.set(m.id, String(m.text || ''));
   });
   const items = rows
-    .filter((m) => m.direction === 'in' && !groqIds.has(m.id) && (!instinctReadAt.has(m.id) || isUnreadInstinct(m)))
+    .filter((m) => m.direction === 'in' && requestsById.has(m.id) && !groqIds.has(m.id) && (!instinctReadAt.has(m.id) || isUnreadInstinct(m)))
     .map((m) => {
       const at = m.at instanceof Date ? m.at : new Date(m.at);
-      const name = names.get(m.id) || previewOf(firstOutById.get(m.id) || '');
+      const request = requestsById.get(m.id);
+      // Same order as the front end's displayTitle: rename title,
+      // then the first outgoing line, then the created date.
+      const name = (request.title && String(request.title).trim()) ||
+        previewOf(firstOutById.get(m.id) || '') ||
+        rssDateTitle(request.created_at);
       const text = String(m.text || '');
       return {
-        // A conversation with no name and no outgoing line (its request
-        // or first message is gone) falls back to the reply's own first
-        // line, so items stay distinguishable in the reader. The fixed
-        // label is the last resort for an empty reply.
-        title: name ? '返信: ' + name.slice(0, 50) : (previewOf(text) || 'Claudeからの返信'),
+        title: '返信: ' + name.slice(0, 50),
         link: threadUrl(m.id),
         guid: m.msg_id ? String(m.msg_id) : String(m.id) + '@' + at.toISOString(),
         pubDate: at,

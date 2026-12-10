@@ -845,17 +845,33 @@ describe('reply RSS feed', () => {
     expect(out.text).toContain('<link>https://freddiefujiwara.com/ai/' + asked.id + '</link>');
   });
 
-  it('falls back to the reply first line when the conversation has no name', () => {
+  it('excludes replies whose conversation no longer exists on screen', () => {
     props.RSS_TOKEN = 'rss-dummy';
-    // create the sheets, then drop the request's own rows so only
-    // nameless replies remain
+    // create the sheets, then add replies whose request rows are gone:
+    // the front end cannot show these conversations, so the feed has
+    // no on-screen title to name them with and leaves them out
     expect(post({ token: TOKEN, action: 'ask', prompt: '作成用' }).ok).toBe(true);
     sheets['messages'].appendRow(['orphan-id', 1, 'in', '孤立した返信の一行目\n二行目', '2026-11-25T01:00:00.000Z', 'msg-1']);
     sheets['messages'].appendRow(['empty-id', 1, 'in', '', '2026-11-25T02:00:00.000Z', 'msg-2']);
 
     const out = Code.doGet({ parameter: { action: 'rss', token: 'rss-dummy' } });
-    expect(out.text).toContain('<title>孤立した返信の一行目</title>');
-    expect(out.text).toContain('<title>Claudeからの返信</title>');
+    expect(out.text).not.toContain('孤立した返信の一行目');
+    expect(out.text).not.toContain('Claudeからの返信');
+    expect(out.text.match(/<item>/g)).toBeNull();
+  });
+
+  it('uses the created date as the title when the conversation has neither name nor outgoing line', () => {
+    props.RSS_TOKEN = 'rss-dummy';
+    expect(post({ token: TOKEN, action: 'ask', prompt: '作成用' }).ok).toBe(true);
+    sheets['requests'].appendRow(['date-id', '2026-11-20T15:05:00.000Z', 'replied', 1, '2026-11-20T15:05:00.000Z', '', 'muse', 'ai', 'chat', '']);
+    sheets['messages'].appendRow(['date-id', 1, 'in', '日時タイトルの返信', '2026-11-25T01:00:00.000Z', 'msg-d1']);
+
+    const out = Code.doGet({ parameter: { action: 'rss', token: 'rss-dummy' } });
+    // the screen's last displayTitle fallback is the created date as
+    // "yyyy/M/d H:mm" in local time; 2026-11-20T15:05:00Z is
+    // 2026/11/21 0:05 in JST
+    expect(out.text).toContain('<title>返信: 2026/11/21 0:05</title>');
+    expect(out.text).toContain('<link>https://freddiefujiwara.com/ai/date-id</link>');
   });
 
   it('cuts the name in the item title to 50 characters', () => {
