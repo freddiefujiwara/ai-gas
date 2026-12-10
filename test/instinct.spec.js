@@ -504,6 +504,19 @@ describe('instinct conversations through the ask/answer API', () => {
   });
 });
 
+  it('lists the newest incoming message id per conversation', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    let list = get({ token: TOKEN, action: 'list' });
+    expect(list.requests[0].last_reply_id).toBe('');
+    threadMessages.push({ ts: '1700000010.000002', user: 'UINSTINCT', text: 'ack' });
+    Code.collectReplies();
+    threadMessages.push({ ts: '1700000020.000003', user: 'UINSTINCT', text: 'answer' });
+    Code.collectReplies();
+    list = get({ token: TOKEN, action: 'list' });
+    expect(list.requests[0].id).toBe(res.id);
+    expect(list.requests[0].last_reply_id).toBe('1700000020.000003');
+  });
+
 describe('collection resilience and fewer sheet reads', () => {
   it('keeps collecting other requests when one request fails', () => {
     const a = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'first' });

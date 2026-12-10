@@ -641,6 +641,7 @@ function formatMessages(messageRows, id) {
       direction: m.direction,
       text: m.text,
       at: m.at instanceof Date ? m.at.toISOString() : String(m.at),
+      msg_id: m.msg_id ? String(m.msg_id) : '',
       attachments: parseAttachments(m.attachments),
     }));
 }
@@ -1942,7 +1943,15 @@ function doList(app, kind) {
   const target = app ? String(app) : DEFAULT_APP;
   const wanted = kind ? normalizeKind(String(kind)) : DEFAULT_KIND;
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
-  const firstOuts = firstOutTextById();
+  const messageRows = readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS));
+  const firstOuts = new Map();
+  // The newest stored incoming message per request, so a client can
+  // tell "a reply I have not seen" apart from "a round I have seen".
+  const lastReplies = new Map();
+  messageRows.forEach((m) => {
+    if (m.direction === 'out' && !firstOuts.has(m.id)) firstOuts.set(m.id, String(m.text || ''));
+    if (m.direction === 'in' && m.msg_id) lastReplies.set(m.id, String(m.msg_id));
+  });
   const previews = new Map();
   firstOuts.forEach((text, id) => previews.set(id, previewOf(text)));
   const requests = readRows(sheet)
@@ -1961,6 +1970,7 @@ function doList(app, kind) {
       round: Number(r.round || 1),
       created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
       last_activity_at: r.last_activity_at instanceof Date ? r.last_activity_at.toISOString() : String(r.last_activity_at),
+      last_reply_id: lastReplies.get(r.id) || '',
     }));
   return { ok: true, requests };
 }
