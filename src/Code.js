@@ -1396,6 +1396,19 @@ function slackConfig() {
   return { token, channel };
 }
 
+// The Slack user the token belongs to. auth.test is called once and
+// the id is kept in the script properties (delete
+// SLACK_OWNER_USER_ID there to resolve it again).
+function slackOwnerUserId() {
+  const saved = getProp('SLACK_OWNER_USER_ID');
+  if (saved) return saved;
+  const result = slackCall('auth.test', {});
+  const id = result && typeof result.user_id === 'string' ? result.user_id : '';
+  if (!id) throw new Error('Slack auth.test did not return a user_id');
+  setProp('SLACK_OWNER_USER_ID', id);
+  return id;
+}
+
 function slackCall(method, params) {
   const { token } = slackConfig();
   let result;
@@ -1574,6 +1587,17 @@ function collectInstinctReplies(request, seen, messageRows) {
   const outTs = instinctOutTs(request.id, messageRows);
   if (outTs.length === 0) return false;
   const { channel } = slackConfig();
+  // Fail closed: without a verified owner id we cannot tell the
+  // owner's own posts from real replies, so collect nothing this
+  // pass. The error marks the request and the next pass retries, so
+  // a temporary auth.test outage delays replies instead of dropping
+  // them or re-ingesting the owner's own messages.
+  let ownerId;
+  try {
+    ownerId = slackOwnerUserId();
+  } catch (err) {
+    throw new Error('Slack owner identity check failed: ' + ((err && err.message) || err));
+  }
   let result;
   try {
     result = slackCall('conversations.replies', {
@@ -1600,6 +1624,10 @@ function collectInstinctReplies(request, seen, messageRows) {
     if (!m || typeof m.ts !== 'string') return;
     if (outTs.indexOf(m.ts) >= 0) return;
     if (m.subtype && m.subtype !== 'file_share') return;
+    // A message the owner wrote himself — typed in Slack directly, or
+    // posted from /ai a moment before its sheet row landed — is not
+    // an incoming reply.
+    if (m.user && m.user === ownerId) return;
     const files = Array.isArray(m.files) ? m.files : [];
     if (seen.has(m.ts)) {
       // Replies collected before Slack images were imported have
