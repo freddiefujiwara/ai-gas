@@ -845,6 +845,19 @@ describe('reply RSS feed', () => {
     expect(out.text).toContain('<link>https://freddiefujiwara.com/ai/' + asked.id + '</link>');
   });
 
+  it('falls back to the reply first line when the conversation has no name', () => {
+    props.RSS_TOKEN = 'rss-dummy';
+    // create the sheets, then drop the request's own rows so only
+    // nameless replies remain
+    expect(post({ token: TOKEN, action: 'ask', prompt: '作成用' }).ok).toBe(true);
+    sheets['messages'].appendRow(['orphan-id', 1, 'in', '孤立した返信の一行目\n二行目', '2026-11-25T01:00:00.000Z', 'msg-1']);
+    sheets['messages'].appendRow(['empty-id', 1, 'in', '', '2026-11-25T02:00:00.000Z', 'msg-2']);
+
+    const out = Code.doGet({ parameter: { action: 'rss', token: 'rss-dummy' } });
+    expect(out.text).toContain('<title>孤立した返信の一行目</title>');
+    expect(out.text).toContain('<title>Claudeからの返信</title>');
+  });
+
   it('cuts the name in the item title to 50 characters', () => {
     props.RSS_TOKEN = 'rss-dummy';
     const longLine = 'あ'.repeat(60);

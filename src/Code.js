@@ -2164,7 +2164,11 @@ function doRss() {
       const name = names.get(m.id) || previewOf(firstOutById.get(m.id) || '');
       const text = String(m.text || '');
       return {
-        title: name ? '返信: ' + name.slice(0, 50) : 'Claudeからの返信',
+        // A conversation with no name and no outgoing line (its request
+        // or first message is gone) falls back to the reply's own first
+        // line, so items stay distinguishable in the reader. The fixed
+        // label is the last resort for an empty reply.
+        title: name ? '返信: ' + name.slice(0, 50) : (previewOf(text) || 'Claudeからの返信'),
         link: threadUrl(m.id),
         guid: m.msg_id ? String(m.msg_id) : String(m.id) + '@' + at.toISOString(),
         pubDate: at,
