@@ -27,13 +27,21 @@ function makeSheet(name) {
       )));
     },
     getLastRow() { return this.rows.length; },
+    getLastColumn() { return this.rows.reduce((n, r) => Math.max(n, r.length), 0); },
     getDataRange() {
       const self = this;
       return { getValues: () => self.rows.map((r) => [...r]) };
     },
-    getRange(row, col) {
+    getRange(row, col, numRows = 1, numCols = 1) {
       const self = this;
-      return { setValue: (v) => { self.rows[row - 1][col - 1] = v; }, setNumberFormat: () => {} };
+      return {
+        setValue: (v) => { self.rows[row - 1][col - 1] = v; },
+        setNumberFormat: () => {},
+        getValues: () => Array.from({ length: numRows }, (_, i) => Array.from(
+          { length: numCols },
+          (_, j) => (self.rows[row - 1 + i] || [])[col - 1 + j] ?? '',
+        )),
+      };
     },
     deleteRow(row) { this.rows.splice(row - 1, 1); },
   };
@@ -549,6 +557,19 @@ describe('collection resilience and fewer sheet reads', () => {
     const small = countReads();
     for (let i = 0; i < 4; i += 1) post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'more ' + i });
     expect(countReads()).toBe(small);
+  });
+
+  it('ensures columns from the header row only, without reading the whole sheet', () => {
+    post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'one' });
+    const reqSheet = Object.values(sheets).find((sh) => sh.rows[0] && sh.rows[0].includes('engine'));
+    const spy = vi.spyOn(reqSheet, 'getDataRange');
+    Code.ensureColumns(reqSheet, ['title', 'engine', 'app', 'kind', 'read_at']);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+    // A missing column is still appended to the header row.
+    reqSheet.rows[0] = reqSheet.rows[0].filter((h) => h !== 'read_at');
+    Code.ensureColumns(reqSheet, ['read_at']);
+    expect(reqSheet.rows[0]).toContain('read_at');
   });
 
   it('looks up the polling trigger only when not recently verified', () => {
