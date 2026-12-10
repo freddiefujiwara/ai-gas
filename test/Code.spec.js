@@ -28,13 +28,21 @@ function makeSheet(name) {
     rows: [],
     appendRow(row) { this.rows.push([...row]); },
     getLastRow() { return this.rows.length; },
+    getLastColumn() { return this.rows.reduce((n, r) => Math.max(n, r.length), 0); },
     getDataRange() {
       const self = this;
       return { getValues: () => self.rows.map((r) => [...r]) };
     },
-    getRange(row, col) {
+    getRange(row, col, numRows = 1, numCols = 1) {
       const self = this;
-      return { setValue: (v) => { self.rows[row - 1][col - 1] = v; }, setNumberFormat: () => {} };
+      return {
+        setValue: (v) => { self.rows[row - 1][col - 1] = v; },
+        setNumberFormat: () => {},
+        getValues: () => Array.from({ length: numRows }, (_, i) => Array.from(
+          { length: numCols },
+          (_, j) => (self.rows[row - 1 + i] || [])[col - 1 + j] ?? '',
+        )),
+      };
     },
     deleteRow(row) { this.rows.splice(row - 1, 1); },
   };

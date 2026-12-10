@@ -499,62 +499,21 @@ function getSpreadsheet() {
   return SpreadsheetApp.openById(id);
 }
 
-function ensureRequestsTitleColumn(sheet) {
-  const values = sheet.getDataRange().getValues();
-  if (!values || values.length === 0) return;
-  const headerRow = values[0] || [];
-  if (headerRow.indexOf('title') >= 0) return;
-  sheet.getRange(1, headerRow.length + 1).setValue('title');
-}
-
-// Same migration as the requests title column, for sheets created
-// before message rows carried attachments.
-function ensureMessagesAttachmentsColumn(sheet) {
-  const values = sheet.getDataRange().getValues();
-  if (!values || values.length === 0) return;
-  const headerRow = values[0] || [];
-  if (headerRow.indexOf('attachments') >= 0) return;
-  sheet.getRange(1, headerRow.length + 1).setValue('attachments');
-}
-
-// Same migration as the title column, for sheets created before
-// requests carried an engine (muse / groq).
-function ensureRequestsEngineColumn(sheet) {
-  const values = sheet.getDataRange().getValues();
-  if (!values || values.length === 0) return;
-  const headerRow = values[0] || [];
-  if (headerRow.indexOf('engine') >= 0) return;
-  sheet.getRange(1, headerRow.length + 1).setValue('engine');
-}
-
-// Same migration again, for sheets created before requests
-// carried the owning app's name.
-function ensureRequestsAppColumn(sheet) {
-  const values = sheet.getDataRange().getValues();
-  if (!values || values.length === 0) return;
-  const headerRow = values[0] || [];
-  if (headerRow.indexOf('app') >= 0) return;
-  sheet.getRange(1, headerRow.length + 1).setValue('app');
-}
-
-// Same migration again, for sheets created before requests
-// carried a kind (chat / translate).
-function ensureRequestsKindColumn(sheet) {
-  const values = sheet.getDataRange().getValues();
-  if (!values || values.length === 0) return;
-  const headerRow = values[0] || [];
-  if (headerRow.indexOf('kind') >= 0) return;
-  sheet.getRange(1, headerRow.length + 1).setValue('kind');
-}
-
-// Requests created before the read_at column existed (when the
-// owner last opened the conversation, for the RSS unread filter).
-function ensureRequestsReadAtColumn(sheet) {
-  const values = sheet.getDataRange().getValues();
-  if (!values || values.length === 0) return;
-  const headerRow = values[0] || [];
-  if (headerRow.indexOf('read_at') >= 0) return;
-  sheet.getRange(1, headerRow.length + 1).setValue('read_at');
+// Column migrations for sheets created before a column existed
+// (requests: title / engine / app / kind / read_at, messages:
+// attachments). Read only the header row: this runs on every
+// getSheet call, and reading the whole sheet per column made
+// every API call scan all rows several times over.
+function ensureColumns(sheet, names) {
+  if (sheet.getLastRow() === 0) return;
+  const lastColumn = sheet.getLastColumn();
+  if (!lastColumn) return;
+  const headerRow = sheet.getRange(1, 1, 1, lastColumn).getValues()[0] || [];
+  names.forEach((name) => {
+    if (headerRow.indexOf(name) >= 0) return;
+    sheet.getRange(1, headerRow.length + 1).setValue(name);
+    headerRow.push(name);
+  });
 }
 
 function getSheet(name, headers) {
@@ -565,13 +524,9 @@ function getSheet(name, headers) {
     sheet.appendRow(headers);
   }
   if (name === REQUESTS_SHEET) {
-    ensureRequestsTitleColumn(sheet);
-    ensureRequestsEngineColumn(sheet);
-    ensureRequestsAppColumn(sheet);
-    ensureRequestsKindColumn(sheet);
-    ensureRequestsReadAtColumn(sheet);
+    ensureColumns(sheet, ['title', 'engine', 'app', 'kind', 'read_at']);
   }
-  if (name === MESSAGES_SHEET) ensureMessagesAttachmentsColumn(sheet);
+  if (name === MESSAGES_SHEET) ensureColumns(sheet, ['attachments']);
   return sheet;
 }
 
@@ -609,6 +564,15 @@ function kindOf(request, firstOutText) {
     return TRANSLATE_KIND;
   }
   return DEFAULT_KIND;
+}
+
+// One column's data values (header excluded), for checks that
+// only need that column and should not pull every row's text.
+function readColumn(sheet, headers, name) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  const col = headers.indexOf(name) + 1;
+  return sheet.getRange(2, col, lastRow - 1, 1).getValues().map((row) => row[0]);
 }
 
 function readRows(sheet) {
@@ -669,9 +633,8 @@ function parseAttachments(raw) {
     }));
 }
 
-function readMessages(id) {
-  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
-  return readRows(sheet)
+function formatMessages(messageRows, id) {
+  return messageRows
     .filter((m) => m.id === id)
     .map((m) => ({
       round: m.round,
@@ -680,6 +643,11 @@ function readMessages(id) {
       at: m.at instanceof Date ? m.at.toISOString() : String(m.at),
       attachments: parseAttachments(m.attachments),
     }));
+}
+
+function readMessages(id) {
+  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
+  return formatMessages(readRows(sheet), id);
 }
 
 // Reads the messages sheet once; callers that handle several
@@ -1373,7 +1341,7 @@ function syncPollingTrigger(hasPending) {
 
 function hasPendingRequests() {
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
-  return readRows(sheet).some((r) => r.status === 'pending');
+  return readColumn(sheet, REQUESTS_HEADERS, 'status').some((status) => status === 'pending');
 }
 
 // The requests reply collection still watches: pending ones, plus
@@ -1643,6 +1611,7 @@ function collectInstinctReplies(request, seen, messageRows) {
           getSheet(MESSAGES_SHEET, MESSAGES_HEADERS)
             .getRange(stored._row, MESSAGES_HEADERS.indexOf('attachments') + 1)
             .setValue(JSON.stringify(attachments));
+          stored.attachments = JSON.stringify(attachments);
           gotReply = true;
         }
       }
@@ -1651,10 +1620,19 @@ function collectInstinctReplies(request, seen, messageRows) {
     const text = String(m.text || '');
     if (!text.trim() && files.length === 0) return;
     seen.add(m.ts);
-    appendMessage(
-      request.id, replyRoundFor(request, m.ts, messageRows), 'in', text,
-      new Date(Number(m.ts) * 1000), m.ts, saveSlackImageAttachments(files),
-    );
+    const round = replyRoundFor(request, m.ts, messageRows);
+    const at = new Date(Number(m.ts) * 1000);
+    const attachments = saveSlackImageAttachments(files);
+    appendMessage(request.id, round, 'in', text, at, m.ts, attachments);
+    // Keep the caller's snapshot current so a read that collected
+    // replies can answer from it without re-reading the sheet.
+    if (messageRows) {
+      messageRows.push({
+        id: request.id, round, direction: 'in', text,
+        at: at.toISOString(), msg_id: m.ts,
+        attachments: attachments && attachments.length ? JSON.stringify(attachments) : '',
+      });
+    }
     gotReply = true;
   });
   return gotReply;
@@ -1664,24 +1642,33 @@ function collectInstinctReplies(request, seen, messageRows) {
 // opening it shows the latest thread replies even after the
 // polling window has closed. Failures (Slack not configured yet,
 // network) leave the stored state untouched.
+// Returns { request, messageRows } when collection ran, so the
+// caller can answer from that snapshot instead of re-reading both
+// sheets; null when it did not run (lock busy, not instinct, or a
+// failure), in which case the caller reads stored state itself.
 function collectInstinctOnRead(id) {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
+  if (!lock.tryLock(1000)) return null;
   try {
     const { sheet, request } = findRequest(id);
-    if (!request || engineOf(request) !== 'instinct') return;
+    if (!request || engineOf(request) !== 'instinct') return null;
     const messageRows = loadMessageRows();
     const seen = collectedMsgIds(id, messageRows);
     if (collectInstinctReplies(request, seen, messageRows)) {
+      const now = new Date().toISOString();
       updateRequest(sheet, request, {
-        status: 'replied', last_activity_at: new Date().toISOString(),
+        status: 'replied', last_activity_at: now,
       });
+      request.status = 'replied';
+      request.last_activity_at = now;
       syncPollingTrigger(true);
     }
+    return { request, messageRows };
   } catch (err) {
     // read stays available with whatever is already stored; the
     // error is logged (message only, never tokens or payloads)
     console.error('collectInstinctOnRead failed: ' + errorMessage(err));
+    return null;
   } finally {
     lock.releaseLock();
   }
@@ -1689,8 +1676,8 @@ function collectInstinctOnRead(id) {
 
 function checkDailyAskLimit(sheet) {
   const today = Utilities.formatDate(new Date(), TIME_ZONE, 'yyyy-MM-dd');
-  const todaysCount = readRows(sheet).filter((r) => {
-    const created = r.created_at instanceof Date ? r.created_at : new Date(r.created_at);
+  const todaysCount = readColumn(sheet, REQUESTS_HEADERS, 'created_at').filter((value) => {
+    const created = value instanceof Date ? value : new Date(value);
     return Utilities.formatDate(created, TIME_ZONE, 'yyyy-MM-dd') === today;
   }).length;
   if (todaysCount >= DAILY_ASK_LIMIT) throw new Error('daily ask limit reached');
@@ -1896,8 +1883,10 @@ function doAnswer(id, text, model, attachmentList) {
 // round trip so a stored conversation opens at sheet speed; the
 // app then reads again without it to pick up fresh replies.
 function doResult(id, app, collect) {
-  if (collect !== false && String(collect) !== '0' && String(collect) !== 'false') collectInstinctOnRead(id);
-  const { request } = findRequest(id);
+  const collected = (collect !== false && String(collect) !== '0' && String(collect) !== 'false')
+    ? collectInstinctOnRead(id)
+    : null;
+  const request = collected ? collected.request : findRequest(id).request;
   if (!request) throw new Error('request not found');
   // A conversation is only visible to its own app; without an app
   // parameter the caller is the web front, which sees its own
@@ -1906,7 +1895,7 @@ function doResult(id, app, collect) {
   if (appOf(request) !== target) throw new Error('request not found');
   // The detail opens whatever the kind: kind only decides which
   // list a conversation appears in.
-  const messages = readMessages(id);
+  const messages = collected ? formatMessages(collected.messageRows, id) : readMessages(id);
   const firstOut = messages.find((m) => m.direction === 'out');
   return {
     ok: true,
@@ -1986,9 +1975,10 @@ function doSearch(q, app, kind) {
   if (needle.length > SEARCH_QUERY_MAX) throw new Error('query is too long');
   const target = app ? String(app) : DEFAULT_APP;
   const wanted = kind ? normalizeKind(String(kind)) : DEFAULT_KIND;
-  const firstOuts = firstOutTextById();
+  const firstOuts = new Map();
   const hits = new Map();
   readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS)).forEach((m) => {
+    if (m.direction === 'out' && !firstOuts.has(m.id)) firstOuts.set(m.id, String(m.text || ''));
     const text = String(m.text || '');
     const at = text.toLowerCase().indexOf(needle);
     if (at < 0) return;
@@ -2555,4 +2545,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
