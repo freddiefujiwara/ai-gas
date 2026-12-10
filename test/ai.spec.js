@@ -359,16 +359,17 @@ describe('engine column migration', () => {
 describe('rss excludes groq conversations', () => {
   it('lists only Muse replies', () => {
     post({ token: TOKEN, action: 'ask', engine: 'groq', prompt: 'groq question' });
-    const muse = post({ token: TOKEN, action: 'ask', prompt: 'muse question' });
-    // Simulate a collected Muse reply.
+    // A Muse conversation (the live Muse ask route needs the Gmail
+    // bridge, which this suite does not mock) with a collected reply.
+    sheets.requests.appendRow(['muse-1', '2026-11-25T00:00:00.000Z', 'replied', 1, '2026-11-25T00:00:00.000Z', '', 'muse', 'ai', 'chat', '']);
     sheets.messages.appendRow([
-      muse.id, 1, 'in', 'claude reply', new Date().toISOString(), 'msg-1', '',
+      'muse-1', 1, 'in', 'claude reply', new Date().toISOString(), 'msg-1', '',
     ]);
 
     const out = Code.doGet({ parameter: { action: 'rss', token: RSS_TOKEN } });
     expect(out.text).toContain('claude reply');
     expect(out.text).not.toContain('groq answer');
-    expect(out.text).toContain('https://freddiefujiwara.com/ai/' + muse.id);
+    expect(out.text).toContain('https://freddiefujiwara.com/ai/muse-1');
   });
 });
 
