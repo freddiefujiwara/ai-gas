@@ -1875,6 +1875,26 @@ function checkDailyAskLimit(sheet) {
   if (todaysCount >= DAILY_ASK_LIMIT) throw new Error('daily ask limit reached');
 }
 
+// Best-effort mail nudge for muse-slack sends: Muse's mailbox
+// notices new mail as it arrives, so a short "check #muse" mail
+// can beat the periodic Slack check. Slack stays the source of
+// truth (the request text is not included), and a mail failure
+// never fails the request itself.
+function notifyClaudeSlackByMail(id) {
+  try {
+    const sent = gmailBridgeCall('bridge_send', {
+      id: 'muse-slack-notify',
+      round: 1,
+      to: getMuseEmail(),
+      subject: 'zegs.slack.com の #muse を確認してください',
+      message: 'zegs.slack.com の #muse を確認してください。\n会話ID: ' + id,
+    });
+    if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the notification');
+  } catch (err) {
+    console.error('notifyClaudeSlackByMail failed: ' + errorMessage(err));
+  }
+}
+
 function doSlackAsk(engine, text, kind, attachments) {
   const sent = textWithAttachmentLinks(text, attachments);
   if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
@@ -1886,6 +1906,7 @@ function doSlackAsk(engine, text, kind, attachments) {
   sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', engine, DEFAULT_APP, normalizeKind(kind)]);
   appendMessage(id, 1, 'out', text, now, ts, attachments);
   syncPollingTrigger(true);
+  if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(id);
   return { ok: true, id, status: 'pending', round: 1, engine };
 }
 
@@ -1904,6 +1925,7 @@ function doSlackAnswer(sheet, request, body, attachments) {
   updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
   appendMessage(request.id, round, 'out', body, now, ts, attachments);
   syncPollingTrigger(true);
+  if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(request.id);
   return { ok: true, id: request.id, status: 'pending', round, engine };
 }
 
