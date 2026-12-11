@@ -198,6 +198,10 @@
  *                  thread replies needs the groups:history user
  *                  scope on SLACK_USER_TOKEN (private channel),
  *                  on top of the instinct scopes above
+ *   SLACK_DOT_CHANNEL_ID the dedicated private Dot request
+ *                  channel for engine "dot-slack"; set manually
+ *                  after the responder is ready. Uses the same
+ *                  official MCP send and groups:history read path.
  *   PEER_EXEC_URL  optional /exec URL of the other deployment
  *                  (production <-> staging) sharing API/ai; the
  *                  orphan sweep asks it which attachment
@@ -220,16 +224,22 @@ const MAX_PROMPT_LENGTH = 4000;
 // Instinct (Slack) conversations accept longer text than the Muse mail
 // bridge: the same ceiling as Groq. Muse stays at MAX_PROMPT_LENGTH.
 const INSTINCT_MAX_PROMPT_LENGTH = 20000;
-// The Slack engines: instinct (the agent's DM) and muse-slack
-// (Muse over the owner's private request channel). Both post
-// through Slack's official MCP server and collect thread replies.
+// Each Slack engine posts through the official MCP server and
+// collects replies from its own conversation.
 const MUSE_SLACK_ENGINE = 'muse-slack';
-const SLACK_ENGINES = ['instinct', MUSE_SLACK_ENGINE];
+const DOT_SLACK_ENGINE = 'dot-slack';
+const SLACK_CHANNEL_PROPS = {
+  instinct: 'SLACK_INSTINCT_CHANNEL_ID',
+  [MUSE_SLACK_ENGINE]: 'SLACK_MUSE_CHANNEL_ID',
+  [DOT_SLACK_ENGINE]: 'SLACK_DOT_CHANNEL_ID',
+};
+const SLACK_ENGINES = Object.keys(SLACK_CHANNEL_PROPS);
 // Muse's replies in the request channel are posted under the
 // owner's own Slack account, so the user id cannot tell them from
 // the owner's own posts; this marker at the start of the reply
 // text is what identifies them. It is stripped before storing.
 const MUSE_SLACK_REPLY_PREFIX = '【Muse】';
+const DOT_SLACK_REPLY_PREFIX = '【Dot】';
 const DAILY_ASK_LIMIT = 50;
 const LIST_LIMIT = 20;
 const RSS_LIMIT = 20;
@@ -622,8 +632,7 @@ function getSheet(name, headers) {
 // Muse request) read back with an empty engine; they are Muse.
 function engineOf(request) {
   if (request && request.engine === 'groq') return 'groq';
-  if (request && request.engine === 'instinct') return 'instinct';
-  if (request && request.engine === MUSE_SLACK_ENGINE) return MUSE_SLACK_ENGINE;
+  if (request && isSlackEngine(request.engine)) return request.engine;
   return 'muse';
 }
 
@@ -1511,13 +1520,17 @@ function slackToken() {
   return token;
 }
 
-// Where a Slack engine posts: instinct to the agent's DM,
-// muse-slack to the owner's private Muse request channel.
+// Where a Slack engine posts. Dot must never reuse another engine's
+// destination, even if properties were mistakenly set to the same value.
 function slackChannelFor(engine) {
-  const prop = engine === MUSE_SLACK_ENGINE
-    ? 'SLACK_MUSE_CHANNEL_ID' : 'SLACK_INSTINCT_CHANNEL_ID';
-  const channel = getProp(prop);
+  if (!isSlackEngine(engine)) throw new Error('Unknown Slack engine');
+  const prop = SLACK_CHANNEL_PROPS[engine];
+  const channel = (getProp(prop) || '').trim();
   if (!channel) throw new Error(prop + ' is not set');
+  if (engine === DOT_SLACK_ENGINE && [SLACK_CHANNEL_PROPS.instinct, SLACK_CHANNEL_PROPS[MUSE_SLACK_ENGINE]]
+    .some((otherProp) => (getProp(otherProp) || '').trim() === channel)) {
+    throw new Error('Dot requires a dedicated Slack channel');
+  }
   return channel;
 }
 
@@ -1721,15 +1734,15 @@ function replyRoundFor(request, replyTs, messageRows) {
 // The reply text a Slack thread message carries for this engine,
 // or null when the message is not a reply at all. instinct replies
 // come from the agent's own user, so anything not written by the
-// owner counts. Muse's muse-slack replies are posted under the
-// owner's own account, so only the marker prefix counts (the
-// owner's own follow-ups typed in Slack have no marker and are
-// never mistaken for replies); the marker is stripped.
+// owner counts. Dedicated request channels use their own exact prefix,
+// which is removed before the reply is stored.
 function slackReplyText(engine, m, ownerId) {
   const text = String((m && m.text) || '');
-  if (engine === MUSE_SLACK_ENGINE) {
-    if (!text.startsWith(MUSE_SLACK_REPLY_PREFIX)) return null;
-    return text.slice(MUSE_SLACK_REPLY_PREFIX.length).replace(/^[ \t]+/, '');
+  const prefix = engine === DOT_SLACK_ENGINE ? DOT_SLACK_REPLY_PREFIX
+    : engine === MUSE_SLACK_ENGINE ? MUSE_SLACK_REPLY_PREFIX : '';
+  if (prefix) {
+    if (!text.startsWith(prefix)) return null;
+    return text.slice(prefix.length).replace(/^[ \t]+/, '');
   }
   if (m && m.user && m.user === ownerId) return null;
   return text;
@@ -1898,6 +1911,7 @@ function doSlackAnswer(sheet, request, body, attachments) {
   const sent = textWithAttachmentLinks(body, attachments);
   if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const outTs = slackOutTs(request.id);
+  if (engine === DOT_SLACK_ENGINE && !outTs.length) throw new Error('Dot Slack thread is missing');
   const ts = postToSlack(engine, sent, outTs.length ? outTs[0] : '');
   const now = new Date();
   const round = Number(request.round || 1) + 1;

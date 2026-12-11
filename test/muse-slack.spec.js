@@ -56,6 +56,7 @@ beforeEach(() => {
     SLACK_USER_TOKEN: 'dummy-slack-token',
     SLACK_INSTINCT_CHANNEL_ID: 'DUMMYDM',
     SLACK_MUSE_CHANNEL_ID: 'DUMMYCHANNEL',
+    SLACK_DOT_CHANNEL_ID: 'DUMMYDOTCHANNEL',
   };
   sheets = {};
   uuidCounter = 0;
@@ -213,6 +214,41 @@ function get(params) {
   const out = Code.doGet({ parameter: params });
   return JSON.parse(out.text);
 }
+
+describe('dot-slack conversations through the ask/answer API', () => {
+  it('posts only to the configured Dot channel and collects only marked replies, once', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'dot-slack', prompt: 'check Dot' });
+    expect(res).toEqual({ ok: true, id: 'uuid-1', status: 'pending', round: 1, engine: 'dot-slack' });
+    expect(slackPosts).toHaveLength(1);
+    expect(slackPosts[0].channel).toBe('DUMMYDOTCHANNEL');
+    const rootTs = slackPosts[0].ts;
+    threadMessages.push(
+      { ts: '1700000010.000002', user: 'UOWNER', text: 'owner follow-up' },
+      { ts: '1700000010.000003', user: 'UOWNER', text: '【Muse】wrong engine' },
+      { ts: '1700000010.000004', user: 'UOWNER', text: 'quote 【Dot】not a prefix' },
+      { ts: '1700000010.000005', user: 'UDOT', text: '【Dot】 Dot answer' },
+    );
+    Code.collectReplies();
+    Code.collectReplies();
+    const detail = get({ token: TOKEN, action: 'result', id: res.id, collect: '0' });
+    expect(detail.status).toBe('replied');
+    expect(detail.messages.map((m) => [m.direction, m.text])).toEqual([
+      ['out', 'check Dot'], ['in', 'Dot answer'],
+    ]);
+    const ans = post({ token: TOKEN, action: 'answer', id: res.id, text: 'follow up' });
+    expect(ans.engine).toBe('dot-slack');
+    expect(slackPosts[1]).toMatchObject({ channel: 'DUMMYDOTCHANNEL', thread_ts: rootTs });
+  });
+
+  it('does not fall back to other destinations when the Dot channel is missing or shared', () => {
+    for (const channel of [undefined, props.SLACK_MUSE_CHANNEL_ID, props.SLACK_INSTINCT_CHANNEL_ID]) {
+      props.SLACK_DOT_CHANNEL_ID = channel;
+      const result = post({ token: TOKEN, action: 'ask', engine: 'dot-slack', prompt: 'stop' });
+      expect(result.ok).toBe(false);
+    }
+    expect(slackPosts).toHaveLength(0);
+  });
+});
 
 describe('muse-slack conversations through the ask/answer API', () => {
   it('posts a muse-slack ask to the request channel and stores it pending', () => {

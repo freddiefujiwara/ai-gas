@@ -104,6 +104,17 @@ Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in
 `SHARE_TOKEN_HASH` / `SHARE_TOKEN_EXPIRES`.
 
+### Dot over Slack
+
+Set `SLACK_DOT_CHANNEL_ID` in Script Properties only after the
+Dot responder can access its dedicated private Slack channel.
+Do not reuse the Muse or Instinct channel, or use the production
+channel for staging. Use separate staging and production settings.
+Sending uses Slack's official MCP server. Reading private replies
+needs the user scope `groups:history`. The collector only accepts
+thread replies starting with `【Dot】` and strips the marker before
+display. The backend does not run the Dot responder itself.
+
 ### Web authentication diagnostics
 
 Look for `auth_failure` in the Apps Script execution logs. The fixed
