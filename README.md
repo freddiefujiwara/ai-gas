@@ -26,6 +26,7 @@ unset, every call is refused.
 | POST | `{token, action:"ask", prompt}` | `{ok, id, status:"pending"}` |
 | POST | `{token, action:"ask", prompt, engine:"groq"}` | `{ok, id, status:"replied", engine:"groq"}` — answered by Groq on the spot, no mail |
 | POST | `{token, action:"ask", prompt, engine:"instinct"}` | `{ok, id, status:"pending", engine:"instinct"}` — posted to the instinct agent's Slack DM; thread replies are collected like mail replies (chat only) |
+| POST | `{token, action:"ask", prompt, engine:"muse-slack"}` | `{ok, id, status:"pending", engine:"muse-slack"}` — posted to the owner's private Slack channel for Muse requests; Muse's thread replies there (marked `【Muse】`) are collected the same way. The mail route stays as the fallback |
 | POST | `{token, action:"upload", name, mimeType, data}` | `{ok, attachment:{fileId, name, url, contentType}}` — saves a base64 image (png/jpeg/webp/gif, max 10 MB) or video (mp4/quicktime/webm, max 100 MB) into `API/ai` shared as ANYONE_WITH_LINK/VIEW; `url` is the lh3 link for images and the Drive player page for videos. One POST can carry only ~50 MB of base64, so videos over ~35 MB must use `upload_chunk` instead |
 | POST | `{token, action:"upload_chunk", uploadId, index, total, name, contentType, dataBase64}` | Slices of a chunked video upload (mp4/quicktime/webm, max 100 MB in total, max 8 MiB per slice before base64). Each slice lands in `API/ai-chunks/<uploadId>/`; the last slice (`index = total-1`) relays them through a Drive resumable upload into the finished file in `API/ai` (one slice in memory at a time; a transient PUT failure is recovered via the resumable status probe and one resend) and answers like `upload`, intermediate slices answer `{ok, received, total}`. The chunk folder is trashed after assembly and on failure; abandoned uploads are swept by the orphan cleanup after 6 hours. A retried final slice returns the finished attachment again |
 | POST | `{token, action:"answer", id, text}` | `{ok, id, status, round}` (Groq conversations resend their stored history) |
@@ -94,7 +95,10 @@ already set). Set the remaining properties by hand: `ALLOWED_EMAIL`,
 engine's Slack user token and DM channel id; the Slack app behind
 the token needs MCP server access enabled, as instinct ignores
 chat.postMessage posts, and the user token needs the `files:read`
-scope or reply images cannot be downloaded from Slack)
+scope or reply images cannot be downloaded from Slack), and
+`SLACK_MUSE_CHANNEL_ID` (the muse-slack engine's private request
+channel id; reading its thread replies needs the `groups:history`
+user scope on the same token)
 (Muse's mailbox address, required), and optionally `GROQ_MODEL`.
 Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in
