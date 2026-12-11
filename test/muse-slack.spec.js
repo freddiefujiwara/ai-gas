@@ -15,6 +15,8 @@ let tsCounter;
 let driveFiles;
 let slackFileFetches;
 let slackFileResponse;
+let mailPosts;
+let mailFails;
 
 function makeSheet(name) {
   return {
@@ -57,6 +59,8 @@ beforeEach(() => {
     SLACK_INSTINCT_CHANNEL_ID: 'DUMMYDM',
     SLACK_MUSE_CHANNEL_ID: 'DUMMYCHANNEL',
     SLACK_DOT_CHANNEL_ID: 'DUMMYDOTCHANNEL',
+    GMAIL_GAS_URL: 'https://script.google.com/macros/s/DUMMYEXEC/exec',
+    GMAIL_GAS_API_TOKEN: 'dummy-bridge-token-0123456789abcdef',
   };
   sheets = {};
   uuidCounter = 0;
@@ -66,6 +70,8 @@ beforeEach(() => {
   driveFiles = [];
   slackFileFetches = [];
   slackFileResponse = null;
+  mailPosts = [];
+  mailFails = false;
   vi.useFakeTimers();
   vi.setSystemTime(new Date('2026-12-08T10:00:00Z'));
 
@@ -192,6 +198,12 @@ beforeEach(() => {
           }),
         };
       }
+      if (url === 'https://script.google.com/macros/s/DUMMYEXEC/exec') {
+        const body = JSON.parse(options.payload);
+        mailPosts.push(body);
+        if (mailFails) return reply({ ok: false, error: 'send_failed' });
+        return reply({ ok: true, mode: 'live', sent: true });
+      }
       if (url === 'https://slack.com/api/conversations.history') {
         return reply({ ok: true, messages: threadMessages });
       }
@@ -238,6 +250,7 @@ describe('dot-slack conversations through the ask/answer API', () => {
     const ans = post({ token: TOKEN, action: 'answer', id: res.id, text: 'follow up' });
     expect(ans.engine).toBe('dot-slack');
     expect(slackPosts[1]).toMatchObject({ channel: 'DUMMYDOTCHANNEL', thread_ts: rootTs });
+    expect(mailPosts).toHaveLength(0);
   });
 
   it('does not fall back to other destinations when the Dot channel is missing or shared', () => {
@@ -341,5 +354,33 @@ describe('muse-slack conversations through the ask/answer API', () => {
     Code.collectReplies();
     const detail = get({ token: TOKEN, action: 'result', id: res.id });
     expect(detail.status).toBe('replied');
+  });
+
+  it('sends a mail nudge on muse-slack ask and follow-up, without the request text', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'muse-slack', prompt: 'secret-ish request' });
+    expect(res.ok).toBe(true);
+    expect(mailPosts).toHaveLength(1);
+    expect(mailPosts[0].action).toBe('bridge_send');
+    expect(mailPosts[0].to).toBe('claude@example.com');
+    expect(mailPosts[0].subject).toContain('#muse');
+    expect(mailPosts[0].message).toContain(res.id);
+    expect(mailPosts[0].message).not.toContain('secret-ish request');
+    const ans = post({ token: TOKEN, action: 'answer', id: res.id, text: 'follow up' });
+    expect(ans.ok).toBe(true);
+    expect(mailPosts).toHaveLength(2);
+  });
+
+  it('still accepts the request when the mail nudge fails', () => {
+    mailFails = true;
+    const res = post({ token: TOKEN, action: 'ask', engine: 'muse-slack', prompt: 'please check' });
+    expect(res.ok).toBe(true);
+    expect(slackPosts).toHaveLength(1);
+    expect(mailPosts).toHaveLength(1);
+  });
+
+  it('does not send a mail nudge for instinct', () => {
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    expect(res.ok).toBe(true);
+    expect(mailPosts).toHaveLength(0);
   });
 });
