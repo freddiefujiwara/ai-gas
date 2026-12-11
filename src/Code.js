@@ -41,6 +41,13 @@
  *     are collected like Muse's mail replies. The optional "kind"
  *     field works as for groq below, so the translate panel can
  *     use instinct too.
+ *   POST {token, action:"ask", prompt, engine:"muse-slack"}
+ *     -> {"ok":true,"id":"<uuid>","status":"pending","engine":"muse-slack"}
+ *     Posted to the owner's private Slack channel for Muse
+ *     requests; Muse's thread replies there (they start with
+ *     the marker in MUSE_SLACK_REPLY_PREFIX) are collected the
+ *     same way. The mail bridge above stays as the fallback
+ *     Muse route. "kind" works as for instinct.
  *   POST {token, action:"ask", prompt, engine:"groq"}
  *     -> {"ok":true,"id":"<uuid>","status":"replied","engine":"groq"}
  *     Answered by Groq on the spot; no mail is sent. An optional
@@ -185,6 +192,12 @@
  *                  download and images silently never import
  *   SLACK_INSTINCT_CHANNEL_ID the instinct agent's Slack DM
  *                  channel id; set manually, never in code
+ *   SLACK_MUSE_CHANNEL_ID the private Slack channel id Muse
+ *                  requests are posted to (engine "muse-slack");
+ *                  set manually, never in code. Reading its
+ *                  thread replies needs the groups:history user
+ *                  scope on SLACK_USER_TOKEN (private channel),
+ *                  on top of the instinct scopes above
  *   PEER_EXEC_URL  optional /exec URL of the other deployment
  *                  (production <-> staging) sharing API/ai; the
  *                  orphan sweep asks it which attachment
@@ -207,6 +220,16 @@ const MAX_PROMPT_LENGTH = 4000;
 // Instinct (Slack) conversations accept longer text than the Muse mail
 // bridge: the same ceiling as Groq. Muse stays at MAX_PROMPT_LENGTH.
 const INSTINCT_MAX_PROMPT_LENGTH = 20000;
+// The Slack engines: instinct (the agent's DM) and muse-slack
+// (Muse over the owner's private request channel). Both post
+// through Slack's official MCP server and collect thread replies.
+const MUSE_SLACK_ENGINE = 'muse-slack';
+const SLACK_ENGINES = ['instinct', MUSE_SLACK_ENGINE];
+// Muse's replies in the request channel are posted under the
+// owner's own Slack account, so the user id cannot tell them from
+// the owner's own posts; this marker at the start of the reply
+// text is what identifies them. It is stripped before storing.
+const MUSE_SLACK_REPLY_PREFIX = '【Muse】';
 const DAILY_ASK_LIMIT = 50;
 const LIST_LIMIT = 20;
 const RSS_LIMIT = 20;
@@ -600,7 +623,12 @@ function getSheet(name, headers) {
 function engineOf(request) {
   if (request && request.engine === 'groq') return 'groq';
   if (request && request.engine === 'instinct') return 'instinct';
+  if (request && request.engine === MUSE_SLACK_ENGINE) return MUSE_SLACK_ENGINE;
   return 'muse';
+}
+
+function isSlackEngine(engine) {
+  return SLACK_ENGINES.indexOf(engine) >= 0;
 }
 
 // Requests created before the app column existed read back with
@@ -1427,7 +1455,7 @@ function isCollectableRequest(request, now) {
   }
   // instinct may post an acknowledgement first and the answer
   // minutes later, so replied is not the end of collection.
-  if (request.status === 'replied' && engineOf(request) === 'instinct') {
+  if (request.status === 'replied' && isSlackEngine(engineOf(request))) {
     return ageMs <= INSTINCT_COLLECT_HOURS * 60 * 60 * 1000;
   }
   return false;
@@ -1436,7 +1464,7 @@ function isCollectableRequest(request, now) {
 // A replied instinct request is past its every-pass window once its
 // last activity is older than INSTINCT_COLLECT_MINUTES.
 function isWarmInstinctRequest(request, now) {
-  if (request.status !== 'replied' || engineOf(request) !== 'instinct') return false;
+  if (request.status !== 'replied' || !isSlackEngine(engineOf(request))) return false;
   const last = request.last_activity_at instanceof Date
     ? request.last_activity_at
     : new Date(request.last_activity_at);
@@ -1477,12 +1505,24 @@ function hasCollectableRequests() {
 // cell, so no schema change is needed. Both the token and the DM
 // channel id live in script properties, never in code. The Slack
 // app behind the token must have MCP server access enabled.
-function slackConfig() {
+function slackToken() {
   const token = getProp('SLACK_USER_TOKEN');
   if (!token) throw new Error('SLACK_USER_TOKEN is not set');
-  const channel = getProp('SLACK_INSTINCT_CHANNEL_ID');
-  if (!channel) throw new Error('SLACK_INSTINCT_CHANNEL_ID is not set');
-  return { token, channel };
+  return token;
+}
+
+// Where a Slack engine posts: instinct to the agent's DM,
+// muse-slack to the owner's private Muse request channel.
+function slackChannelFor(engine) {
+  const prop = engine === MUSE_SLACK_ENGINE
+    ? 'SLACK_MUSE_CHANNEL_ID' : 'SLACK_INSTINCT_CHANNEL_ID';
+  const channel = getProp(prop);
+  if (!channel) throw new Error(prop + ' is not set');
+  return channel;
+}
+
+function slackConfig(engine) {
+  return { token: slackToken(), channel: slackChannelFor(engine) };
 }
 
 // The Slack user the token belongs to. auth.test is called once and
@@ -1499,7 +1539,7 @@ function slackOwnerUserId() {
 }
 
 function slackCall(method, params) {
-  const { token } = slackConfig();
+  const token = slackToken();
   let result;
   try {
     const response = UrlFetchApp.fetch(SLACK_API_BASE + method, {
@@ -1577,8 +1617,8 @@ function slackMcpMessageTs(result) {
   return '';
 }
 
-function postToInstinct(text, threadTs) {
-  const { token, channel } = slackConfig();
+function postToSlack(engine, text, threadTs) {
+  const { token, channel } = slackConfig(engine);
   const args = { channel_id: channel, message: text };
   if (threadTs) args.thread_ts = threadTs;
   let parsed;
@@ -1616,15 +1656,23 @@ function postToInstinct(text, threadTs) {
   return ts;
 }
 
+function postToInstinct(text, threadTs) {
+  return postToSlack('instinct', text, threadTs);
+}
+
 // The Slack ts values of this conversation's outgoing messages:
 // the first is the thread root instinct replies in, the rest are
 // follow-ups posted into the same thread. Collection skips all of
 // them, so the owner's own posts never come back as replies.
-function instinctOutTs(id, messageRows) {
+function slackOutTs(id, messageRows) {
   const rows = messageRows || loadMessageRows();
   return rows
     .filter((m) => m.id === id && m.direction === 'out' && m.msg_id)
     .map((m) => String(m.msg_id));
+}
+
+function instinctOutTs(id, messageRows) {
+  return slackOutTs(id, messageRows);
 }
 
 // Rows stored before msg_id was written as text hold the Slack
@@ -1633,7 +1681,7 @@ function instinctOutTs(id, messageRows) {
 // (same whole-second part, same opening text) and repair the
 // stored cell so later collection and follow-ups work.
 function recoverInstinctRootTs(request, storedTs) {
-  const { channel } = slackConfig();
+  const channel = slackChannelFor(engineOf(request));
   const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   const outRow = readRows(sheet)
     .find((m) => m.id === request.id && m.direction === 'out' && m.msg_id);
@@ -1670,12 +1718,30 @@ function replyRoundFor(request, replyTs, messageRows) {
   return round || Number(request.round || 1);
 }
 
-// Collects instinct's thread replies for one request. Returns true
-// when at least one new reply was stored.
-function collectInstinctReplies(request, seen, messageRows) {
-  const outTs = instinctOutTs(request.id, messageRows);
+// The reply text a Slack thread message carries for this engine,
+// or null when the message is not a reply at all. instinct replies
+// come from the agent's own user, so anything not written by the
+// owner counts. Muse's muse-slack replies are posted under the
+// owner's own account, so only the marker prefix counts (the
+// owner's own follow-ups typed in Slack have no marker and are
+// never mistaken for replies); the marker is stripped.
+function slackReplyText(engine, m, ownerId) {
+  const text = String((m && m.text) || '');
+  if (engine === MUSE_SLACK_ENGINE) {
+    if (!text.startsWith(MUSE_SLACK_REPLY_PREFIX)) return null;
+    return text.slice(MUSE_SLACK_REPLY_PREFIX.length).replace(/^[ \t]+/, '');
+  }
+  if (m && m.user && m.user === ownerId) return null;
+  return text;
+}
+
+// Collects a Slack engine's thread replies for one request.
+// Returns true when at least one new reply was stored.
+function collectSlackReplies(request, seen, messageRows) {
+  const engine = engineOf(request);
+  const outTs = slackOutTs(request.id, messageRows);
   if (outTs.length === 0) return false;
-  const { channel } = slackConfig();
+  const channel = slackChannelFor(engine);
   // Fail closed: without a verified owner id we cannot tell the
   // owner's own posts from real replies, so collect nothing this
   // pass. The error marks the request and the next pass retries, so
@@ -1715,8 +1781,9 @@ function collectInstinctReplies(request, seen, messageRows) {
     if (m.subtype && m.subtype !== 'file_share') return;
     // A message the owner wrote himself — typed in Slack directly, or
     // posted from /ai a moment before its sheet row landed — is not
-    // an incoming reply.
-    if (m.user && m.user === ownerId) return;
+    // an incoming reply (slackReplyText decides per engine).
+    const text = slackReplyText(engine, m, ownerId);
+    if (text === null) return;
     const files = Array.isArray(m.files) ? m.files : [];
     if (seen.has(m.ts)) {
       // Replies collected before Slack images were imported have
@@ -1734,7 +1801,6 @@ function collectInstinctReplies(request, seen, messageRows) {
       }
       return;
     }
-    const text = String(m.text || '');
     if (!text.trim() && files.length === 0) return;
     seen.add(m.ts);
     const round = replyRoundFor(request, m.ts, messageRows);
@@ -1755,7 +1821,11 @@ function collectInstinctReplies(request, seen, messageRows) {
   return gotReply;
 }
 
-// Best-effort collection when an instinct conversation is read, so
+function collectInstinctReplies(request, seen, messageRows) {
+  return collectSlackReplies(request, seen, messageRows);
+}
+
+// Best-effort collection when a Slack conversation is read, so
 // opening it shows the latest thread replies even after the
 // polling window has closed. Failures (Slack not configured yet,
 // network) leave the stored state untouched.
@@ -1763,16 +1833,16 @@ function collectInstinctReplies(request, seen, messageRows) {
 // caller can answer from that snapshot instead of re-reading both
 // sheets; null when it did not run (lock busy, not instinct, or a
 // failure), in which case the caller reads stored state itself.
-function collectInstinctOnRead(id) {
+function collectSlackOnRead(id) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return null;
   try {
     const { sheet, request } = findRequest(id);
-    if (!request || engineOf(request) !== 'instinct') return null;
+    if (!request || !isSlackEngine(engineOf(request))) return null;
     const messageRows = loadMessageRows();
     const seen = collectedMsgIds(id, messageRows);
     noteInstinctCollected(id, new Date());
-    if (collectInstinctReplies(request, seen, messageRows)) {
+    if (collectSlackReplies(request, seen, messageRows)) {
       const now = new Date().toISOString();
       updateRequest(sheet, request, {
         status: 'replied', last_activity_at: now,
@@ -1785,11 +1855,15 @@ function collectInstinctOnRead(id) {
   } catch (err) {
     // read stays available with whatever is already stored; the
     // error is logged (message only, never tokens or payloads)
-    console.error('collectInstinctOnRead failed: ' + errorMessage(err));
+    console.error('collectSlackOnRead failed: ' + errorMessage(err));
     return null;
   } finally {
     lock.releaseLock();
   }
+}
+
+function collectInstinctOnRead(id) {
+  return collectSlackOnRead(id);
 }
 
 function checkDailyAskLimit(sheet) {
@@ -1801,31 +1875,40 @@ function checkDailyAskLimit(sheet) {
   if (todaysCount >= DAILY_ASK_LIMIT) throw new Error('daily ask limit reached');
 }
 
-function doInstinctAsk(text, kind, attachments) {
+function doSlackAsk(engine, text, kind, attachments) {
   const sent = textWithAttachmentLinks(text, attachments);
   if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   checkDailyAskLimit(sheet);
-  const ts = postToInstinct(sent, '');
+  const ts = postToSlack(engine, sent, '');
   const now = new Date();
   const id = Utilities.getUuid();
-  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', 'instinct', DEFAULT_APP, normalizeKind(kind)]);
+  sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', engine, DEFAULT_APP, normalizeKind(kind)]);
   appendMessage(id, 1, 'out', text, now, ts, attachments);
   syncPollingTrigger(true);
-  return { ok: true, id, status: 'pending', round: 1, engine: 'instinct' };
+  return { ok: true, id, status: 'pending', round: 1, engine };
 }
 
-function doInstinctAnswer(sheet, request, body, attachments) {
+function doInstinctAsk(text, kind, attachments) {
+  return doSlackAsk('instinct', text, kind, attachments);
+}
+
+function doSlackAnswer(sheet, request, body, attachments) {
+  const engine = engineOf(request);
   const sent = textWithAttachmentLinks(body, attachments);
   if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('text is too long');
-  const outTs = instinctOutTs(request.id);
-  const ts = postToInstinct(sent, outTs.length ? outTs[0] : '');
+  const outTs = slackOutTs(request.id);
+  const ts = postToSlack(engine, sent, outTs.length ? outTs[0] : '');
   const now = new Date();
   const round = Number(request.round || 1) + 1;
   updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
   appendMessage(request.id, round, 'out', body, now, ts, attachments);
   syncPollingTrigger(true);
-  return { ok: true, id: request.id, status: 'pending', round, engine: 'instinct' };
+  return { ok: true, id: request.id, status: 'pending', round, engine };
+}
+
+function doInstinctAnswer(sheet, request, body, attachments) {
+  return doSlackAnswer(sheet, request, body, attachments);
 }
 
 function doAsk(prompt, engine, model, kind, attachmentList) {
@@ -1837,7 +1920,7 @@ function doAsk(prompt, engine, model, kind, attachmentList) {
   }
   const attachments = resolveOutgoingAttachments(attachmentList);
   checkVideoCount(attachments);
-  if (engine === 'instinct') return doInstinctAsk(text, kind, attachments);
+  if (isSlackEngine(engine)) return doSlackAsk(engine, text, kind, attachments);
   const wire = textWithAttachmentLinks(text, attachments);
   if (wire.length > MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
 
@@ -1975,7 +2058,7 @@ function doAnswer(id, text, model, attachmentList) {
   }
   const attachments = resolveOutgoingAttachments(attachmentList);
   checkVideoCount(attachments);
-  if (engineOf(request) === 'instinct') return doInstinctAnswer(sheet, request, body, attachments);
+  if (isSlackEngine(engineOf(request))) return doSlackAnswer(sheet, request, body, attachments);
   const wire = textWithAttachmentLinks(body, attachments);
   if (wire.length > MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const round = Number(request.round || 1) + 1;
@@ -2002,7 +2085,7 @@ function doAnswer(id, text, model, attachmentList) {
 // app then reads again without it to pick up fresh replies.
 function doResult(id, app, collect) {
   const collected = (collect !== false && String(collect) !== '0' && String(collect) !== 'false')
-    ? collectInstinctOnRead(id)
+    ? collectSlackOnRead(id)
     : null;
   const request = collected ? collected.request : findRequest(id).request;
   if (!request) throw new Error('request not found');
@@ -2326,12 +2409,12 @@ export function collectReplies() {
       try {
       const seen = collectedMsgIds(request.id, messageRows);
       let gotReply = false;
-      if (engineOf(request) === 'instinct') {
+      if (isSlackEngine(engineOf(request))) {
         // Past the every-pass window a replied request collects only
         // once every INSTINCT_WARM_COLLECT_EVERY_MINUTES; it stays
         // collectable, so the trigger bookkeeping below still runs.
         if (!isWarmInstinctRequest(request, now) || warmCollectDue(request.id, now)) {
-          gotReply = collectInstinctReplies(request, seen, messageRows);
+          gotReply = collectSlackReplies(request, seen, messageRows);
           noteInstinctCollected(request.id, now);
         }
       } else {
@@ -2678,4 +2761,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };

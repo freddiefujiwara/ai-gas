@@ -639,7 +639,7 @@ describe('collection resilience and fewer sheet reads', () => {
     global.UrlFetchApp.fetch.mockImplementation(() => { throw new Error('network down'); });
     const detail = get({ token: TOKEN, action: 'result', id: res.id });
     expect(detail.ok).toBe(true);
-    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('collectInstinctOnRead failed'));
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('collectSlackOnRead failed'));
     errSpy.mockRestore();
   });
 
