@@ -100,6 +100,16 @@ Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in
 `SHARE_TOKEN_HASH` / `SHARE_TOKEN_EXPIRES`.
 
+### Web authentication diagnostics
+
+Look for `auth_failure` in the Apps Script execution logs. The fixed
+`google_*`, `share_*`, and `session_*` codes distinguish sign-in and
+session failures without recording credentials, links, identities,
+request data, or exception details. Expiry is reported only for a
+matching link or session with a known, elapsed expiry; an unverified
+link may have been replaced, but the reason cannot be determined from
+that request. These logs do not change client responses.
+
 ## Development
 
 - `npm test` — vitest with coverage

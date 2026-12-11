@@ -338,6 +338,15 @@ function isAuthorized(token) {
 
 // ------------------------------------------------------------- sessions
 
+// Pass only fixed reason codes. Never pass request data or exceptions here.
+function logAuthFailure(reason) {
+  try {
+    Logger.log('auth_failure ' + reason);
+  } catch (ignored) {
+    // Diagnostics must not affect the auth result.
+  }
+}
+
 function sha256Hex(text) {
   const bytes = Utilities.computeDigest(
     Utilities.DigestAlgorithm.SHA_256,
@@ -365,36 +374,75 @@ function isAllowedIdTokenPayload(payload) {
 }
 
 function verifyIdToken(idToken) {
-  if (!idToken) return null;
-  const res = UrlFetchApp.fetch(
-    TOKENINFO_URL + '?id_token=' + encodeURIComponent(String(idToken)),
-    { method: 'get', muteHttpExceptions: true },
-  );
-  if (res.getResponseCode() !== 200) return null;
-  let payload = null;
-  try { payload = JSON.parse(res.getContentText()); } catch (err) { return null; }
-  return isAllowedIdTokenPayload(payload) ? payload : null;
+  if (!idToken) {
+    logAuthFailure('google_credential_missing');
+    return null;
+  }
+  try {
+    const res = UrlFetchApp.fetch(
+      TOKENINFO_URL + '?id_token=' + encodeURIComponent(String(idToken)),
+      { method: 'get', muteHttpExceptions: true },
+    );
+    const status = res.getResponseCode();
+    if (status !== 200) {
+      logAuthFailure(status === 429 || (status >= 500 && status < 600)
+        ? 'google_service_unavailable' : 'google_verification_rejected');
+      return null;
+    }
+    let payload;
+    try {
+      payload = JSON.parse(res.getContentText());
+    } catch (err) {
+      logAuthFailure('google_response_unreadable');
+      return null;
+    }
+    if (isAllowedIdTokenPayload(payload)) return payload;
+    logAuthFailure('google_identity_rejected');
+    return null;
+  } catch (err) {
+    logAuthFailure('google_verification_error');
+    throw err;
+  }
 }
 
 function issueSession() {
-  const sheet = getSheet(SESSIONS_SHEET, SESSIONS_HEADERS);
-  const now = new Date();
-  const expires = new Date(now.getTime() + SESSION_TTL_MS);
-  const token = Utilities.getUuid() + Utilities.getUuid();
-  sheet.appendRow([sha256Hex(token), now.toISOString(), expires.toISOString()]);
-  return { sessionToken: token, expiresAt: expires.toISOString() };
+  try {
+    const sheet = getSheet(SESSIONS_SHEET, SESSIONS_HEADERS);
+    const now = new Date();
+    const expires = new Date(now.getTime() + SESSION_TTL_MS);
+    const token = Utilities.getUuid() + Utilities.getUuid();
+    sheet.appendRow([sha256Hex(token), now.toISOString(), expires.toISOString()]);
+    return { sessionToken: token, expiresAt: expires.toISOString() };
+  } catch (err) {
+    logAuthFailure('session_issue_error');
+    throw err;
+  }
 }
 
 function validateSession(token) {
-  if (!token) return false;
-  const sheet = getSheet(SESSIONS_SHEET, SESSIONS_HEADERS);
-  const hash = sha256Hex(token);
-  const now = Date.now();
-  return readRows(sheet).some((r) => {
-    if (r.token_hash !== hash) return false;
-    const exp = r.expires_at instanceof Date ? r.expires_at.getTime() : Date.parse(r.expires_at);
-    return Number.isFinite(exp) && exp > now;
-  });
+  if (!token) {
+    logAuthFailure('session_credential_missing');
+    return false;
+  }
+  try {
+    const sheet = getSheet(SESSIONS_SHEET, SESSIONS_HEADERS);
+    const hash = sha256Hex(token);
+    const now = Date.now();
+    let expired = false;
+    const valid = readRows(sheet).some((r) => {
+      if (r.token_hash !== hash) return false;
+      const exp = r.expires_at instanceof Date ? r.expires_at.getTime() : Date.parse(r.expires_at);
+      if (!Number.isFinite(exp)) return false;
+      if (exp > now) return true;
+      expired = true;
+      return false;
+    });
+    if (!valid) logAuthFailure(expired ? 'session_expired' : 'session_unverified');
+    return valid;
+  } catch (err) {
+    logAuthFailure('session_check_error');
+    throw err;
+  }
 }
 
 // Either credential opens the API: the shared API_TOKEN (scripts)
@@ -439,12 +487,22 @@ function constantTimeEqual(actual, expected) {
 // been issued, and an unparseable or elapsed expiry also fails
 // closed.
 function isShareLoginAuthorized(shareToken) {
-  if (typeof shareToken !== 'string' || !shareToken) return false;
-  const expires = getProp('SHARE_TOKEN_EXPIRES');
-  const expiry = expires ? Date.parse(expires) : null;
-  const notExpired = expiry !== null && Number.isFinite(expiry) && expiry > Date.now();
-  const matches = constantTimeEqual(sha256Hex(shareToken), getProp('SHARE_TOKEN_HASH'));
-  return matches && notExpired;
+  if (typeof shareToken !== 'string' || !shareToken) {
+    logAuthFailure('share_credential_missing');
+    return false;
+  }
+  try {
+    const expires = getProp('SHARE_TOKEN_EXPIRES');
+    const expiry = expires ? Date.parse(expires) : NaN;
+    const notExpired = Number.isFinite(expiry) && expiry > Date.now();
+    const matches = constantTimeEqual(sha256Hex(shareToken), getProp('SHARE_TOKEN_HASH'));
+    if (matches && notExpired) return true;
+    logAuthFailure(matches && Number.isFinite(expiry) ? 'share_expired' : 'share_unverified');
+    return false;
+  } catch (err) {
+    logAuthFailure('share_check_error');
+    throw err;
+  }
 }
 
 function generateShareToken() {

@@ -754,6 +754,132 @@ describe('web sessions (Google sign-in exchange)', () => {
     expect(post({ sessionToken: res.sessionToken, action: 'ask', prompt: 'hi' }).ok).toBe(false);
   });
 
+  describe('server-only auth diagnostics', () => {
+    const unauthorized = { ok: false, error: 'unauthorized' };
+
+    function expectOnlyReason(reason) {
+      expect(global.Logger.log.mock.calls).toEqual([[`auth_failure ${reason}`]]);
+      global.Logger.log.mockClear();
+    }
+
+    it('classifies missing Google credentials, rejected tokens, and upstream unavailability', () => {
+      expect(post({ action: 'exchange_session' })).toEqual(unauthorized);
+      expectOnlyReason('google_credential_missing');
+      expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+
+      for (const [status, reason] of [
+        [400, 'google_verification_rejected'],
+        [429, 'google_service_unavailable'],
+        [503, 'google_service_unavailable'],
+      ]) {
+        const getContentText = vi.fn(() => 'dummy private response');
+        global.UrlFetchApp.fetch.mockReturnValue({ getResponseCode: () => status, getContentText });
+        expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(unauthorized);
+        expectOnlyReason(reason);
+        expect(getContentText).not.toHaveBeenCalled();
+      }
+    });
+
+    it('logs fixed codes for malformed Google responses and disallowed identities', () => {
+      global.UrlFetchApp.fetch.mockReturnValueOnce({
+        getResponseCode: () => 200, getContentText: () => 'not JSON; contains dummy private text',
+      });
+      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(unauthorized);
+      expectOnlyReason('google_response_unreadable');
+      global.UrlFetchApp.fetch.mockReturnValueOnce({
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({ ...PAYLOAD, email: 'different@example.com' }),
+      });
+      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(unauthorized);
+      expectOnlyReason('google_identity_rejected');
+      expect(sheets.sessions).toBeUndefined();
+    });
+
+    it('distinguishes share expiry from an unmatched link or an invalid expiry', () => {
+      const authenticate = (shareToken) => post({ action: 'shareLogin', shareToken });
+      expect(authenticate()).toEqual(unauthorized);
+      expectOnlyReason('share_credential_missing');
+      expect(authenticate('dummy-share-token')).toEqual(unauthorized);
+      expectOnlyReason('share_unverified');
+
+      props.SHARE_TOKEN_HASH = Code.sha256Hex('dummy-share-token');
+      props.SHARE_TOKEN_EXPIRES = 'invalid date';
+      expect(authenticate('dummy-share-token')).toEqual(unauthorized);
+      expectOnlyReason('share_unverified');
+
+      props.SHARE_TOKEN_EXPIRES = new Date(Date.now()).toISOString();
+      expect(authenticate('another-dummy-share-token')).toEqual(unauthorized);
+      expectOnlyReason('share_unverified');
+      expect(authenticate('dummy-share-token')).toEqual(unauthorized);
+      expectOnlyReason('share_expired');
+      expect(sheets.sessions).toBeUndefined();
+
+      props.SHARE_TOKEN_EXPIRES = new Date(Date.now() + 1).toISOString();
+      expect(authenticate('dummy-share-token').ok).toBe(true);
+      expect(global.Logger.log).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes expired sessions without disturbing valid sessions or API token fallback', () => {
+      expect(get({ action: 'list' })).toEqual(unauthorized);
+      expectOnlyReason('session_credential_missing');
+      expect(get({ action: 'list', sessionToken: 'dummy-unknown-session' })).toEqual(unauthorized);
+      expectOnlyReason('session_unverified');
+
+      const { sessionToken, expiresAt } = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+      const liveRow = sheets.sessions.rows[1];
+      expect(get({ action: 'list', sessionToken }).ok).toBe(true);
+      expect(global.Logger.log).not.toHaveBeenCalled();
+
+      vi.setSystemTime(new Date(expiresAt));
+      expect(get({ action: 'list', sessionToken })).toEqual(unauthorized);
+      expectOnlyReason('session_expired');
+      expect(get({ action: 'list', sessionToken, token: TOKEN }).ok).toBe(true);
+      expect(global.Logger.log).not.toHaveBeenCalled();
+
+      sheets.sessions.rows.push([liveRow[0], liveRow[1], new Date(Date.now() + 1)]);
+      expect(get({ action: 'list', sessionToken }).ok).toBe(true);
+      expect(global.Logger.log).not.toHaveBeenCalled();
+
+      sheets.sessions.rows[1][2] = 'bad expiry';
+      sheets.sessions.rows[2][2] = new Date(NaN);
+      expect(post({ action: 'groqKey', sessionToken })).toEqual(unauthorized);
+      expectOnlyReason('session_unverified');
+    });
+
+    it('keeps existing error responses and logs only codes on service exceptions', () => {
+      const err = new Error('fixture backend error with dummy private detail');
+      const failure = { ok: false, error: err.message };
+      global.UrlFetchApp.fetch.mockImplementationOnce(() => { throw err; });
+      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(failure);
+      expectOnlyReason('google_verification_error');
+
+      const getScriptProperties = global.PropertiesService.getScriptProperties;
+      global.PropertiesService.getScriptProperties = () => ({ getProperty: () => { throw err; } });
+      expect(post({ action: 'shareLogin', shareToken: 'dummy-share-token' })).toEqual(failure);
+      expectOnlyReason('share_check_error');
+      global.PropertiesService.getScriptProperties = getScriptProperties;
+
+      vi.spyOn(global.SpreadsheetApp, 'openById').mockImplementation(() => { throw err; });
+      expect(post({ action: 'groqKey', sessionToken: 'dummy-session-token' })).toEqual(failure);
+      expectOnlyReason('session_check_error');
+      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(failure);
+      expectOnlyReason('session_issue_error');
+    });
+
+    it('does not mask an auth denial or a service exception when logging fails', () => {
+      global.Logger.log.mockImplementation(() => { throw new Error('fixture logger failure'); });
+      expect(post({ action: 'exchange_session' })).toEqual(unauthorized);
+      expect(post({ action: 'shareLogin' })).toEqual(unauthorized);
+      expect(get({ action: 'list' })).toEqual(unauthorized);
+
+      const err = new Error('fixture fetch failure');
+      global.UrlFetchApp.fetch.mockImplementationOnce(() => { throw err; });
+      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' }))
+        .toEqual({ ok: false, error: err.message });
+      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' }).ok).toBe(true);
+    });
+  });
+
   it('hands the Groq API key to a live session, and only to one', () => {
     props.GROQ_API_KEY = 'dummy-groq-key';
     const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
