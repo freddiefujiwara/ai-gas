@@ -89,7 +89,8 @@ at 20,000 characters.
 
 Run `setup()` once from the editor: it generates `API_TOKEN` and
 `RSS_TOKEN` and creates the spreadsheet (unless `SPREADSHEET_ID` is
-already set). Set the remaining properties by hand: `ALLOWED_EMAIL`,
+already set). The generated tokens are in Script Properties and are
+not printed in execution logs. Set the remaining properties by hand: `ALLOWED_EMAIL`,
 `GOOGLE_CLIENT_ID`, `GROQ_TOKEN`, `GROQ_API_KEY`, `MUSE_EMAIL`,
 `SLACK_USER_TOKEN` and `SLACK_INSTINCT_CHANNEL_ID` (the instinct
 engine's Slack user token and DM channel id; the Slack app behind
@@ -103,6 +104,17 @@ user scope on the same token)
 Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in
 `SHARE_TOKEN_HASH` / `SHARE_TOKEN_EXPIRES`.
+
+### Dot over Slack
+
+Set `SLACK_DOT_CHANNEL_ID` in Script Properties only after the
+Dot responder can access its dedicated private Slack channel.
+Do not reuse the Muse or Instinct channel, or use the production
+channel for staging. Use separate staging and production settings.
+Sending uses Slack's official MCP server. Reading private replies
+needs the user scope `groups:history`. The collector only accepts
+thread replies starting with `【Dot】` and strips the marker before
+display. The backend does not run the Dot responder itself.
 
 ### Web authentication diagnostics
 
