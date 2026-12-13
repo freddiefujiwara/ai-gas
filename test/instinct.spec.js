@@ -748,3 +748,45 @@ describe('the replied collection window', () => {
   });
 
 });
+
+describe('on-read collection throttle', () => {
+  it('skips collection when a collect ran within the minimum interval', () => {
+    const cache = {};
+    global.CacheService = {
+      getScriptCache: () => ({
+        get: (k) => (k in cache ? cache[k] : null),
+        put: (k, v) => { cache[k] = String(v); },
+      }),
+    };
+    const repliesCalls = () => global.UrlFetchApp.fetch.mock.calls
+      .filter((c) => c[0] === 'https://slack.com/api/conversations.replies').length;
+
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({ ts: '1796724000.000002', user: 'UINSTINCT', text: 'ack' });
+
+    // 最初の読み取りはまだ収集していないので収集する。
+    const before = repliesCalls();
+    const first = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(first.messages.map((m) => m.text)).toEqual(['please check', 'ack']);
+    expect(repliesCalls()).toBe(before + 1);
+
+    // 15秒以内の読み取りでは収集せず、保存済みの状態を返す。
+    vi.setSystemTime(new Date('2026-12-08T10:00:10Z'));
+    const again = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(again.messages.map((m) => m.text)).toEqual(['please check', 'ack']);
+    expect(repliesCalls()).toBe(before + 1);
+
+    // 15秒たてばまた収集する。
+    vi.setSystemTime(new Date('2026-12-08T10:00:16Z'));
+    get({ token: TOKEN, action: 'result', id: res.id });
+    expect(repliesCalls()).toBe(before + 2);
+  });
+
+  it('collects on read again when the cache has no recent collect', () => {
+    // キャッシュが空 (または読めない) なら従来どおり読み取り時に収集する。
+    const res = post({ token: TOKEN, action: 'ask', engine: 'instinct', prompt: 'please check' });
+    threadMessages.push({ ts: '1796724000.000002', user: 'UINSTINCT', text: 'ack' });
+    const detail = get({ token: TOKEN, action: 'result', id: res.id });
+    expect(detail.messages.map((m) => m.text)).toEqual(['please check', 'ack']);
+  });
+});

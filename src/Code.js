@@ -263,6 +263,16 @@ const ORPHAN_CLEANUP_INTERVAL_HOURS = 6;
 const INSTINCT_COLLECT_MINUTES = 15;
 const INSTINCT_COLLECT_HOURS = 24;
 const INSTINCT_WARM_COLLECT_EVERY_MINUTES = 10;
+// result の読み取り時収集は、直近これだけの間に収集済み (1分
+// トリガーまたは前回の読み取り) なら省く。返信待ちの画面は数秒
+// ごとに result を呼ぶため、そのたびにシート全走査と Slack API
+// が走って遅さの原因になっていた。最終収集時刻は既存の
+// 'instinct_collect:<id>' キャッシュをそのまま使う。
+const ON_READ_COLLECT_MIN_INTERVAL_MS = 15000;
+// セッション検証の「有効」の結果だけを短時間覚える秒数。
+// API を呼ぶたびの sessions シート全走査を防ぐ。無効・期限切れは
+// 覚えず、その都度シートで確かめる (fail closed)。
+const SESSION_VALID_CACHE_TTL_SECONDS = 60;
 const SLACK_API_BASE = 'https://slack.com/api/';
 const SLACK_MCP_URL = 'https://mcp.slack.com/mcp';
 const REQUESTS_SHEET = 'requests';
@@ -448,8 +458,15 @@ function validateSession(token) {
     return false;
   }
   try {
-    const sheet = getSheet(SESSIONS_SHEET, SESSIONS_HEADERS);
     const hash = sha256Hex(token);
+    const cacheKey = 'session_valid:' + hash;
+    // キャッシュが使えない環境では毎回シートで確かめるだけ。
+    try {
+      if (CacheService.getScriptCache().get(cacheKey)) return true;
+    } catch (ignored) {
+      // キャッシュなしで続行するだけ。
+    }
+    const sheet = getSheet(SESSIONS_SHEET, SESSIONS_HEADERS);
     const now = Date.now();
     let expired = false;
     const valid = readRows(sheet).some((r) => {
@@ -460,7 +477,15 @@ function validateSession(token) {
       expired = true;
       return false;
     });
-    if (!valid) logAuthFailure(expired ? 'session_expired' : 'session_unverified');
+    if (valid) {
+      try {
+        CacheService.getScriptCache().put(cacheKey, '1', SESSION_VALID_CACHE_TTL_SECONDS);
+      } catch (ignored) {
+        // 書けなくても結果は変わらない。
+      }
+    } else {
+      logAuthFailure(expired ? 'session_expired' : 'session_unverified');
+    }
     return valid;
   } catch (err) {
     logAuthFailure('session_check_error');
@@ -1834,6 +1859,15 @@ function collectInstinctReplies(request, seen, messageRows) {
 // sheets; null when it did not run (lock busy, not instinct, or a
 // failure), in which case the caller reads stored state itself.
 function collectSlackOnRead(id) {
+  // 直近で収集済みなら今回は保存済みの状態をそのまま返す
+  // (呼び出し側は null を受けるとシートの内容で応答する)。
+  // キャッシュが読めない環境では従来どおり毎回収集を試みる。
+  try {
+    const lastCollect = Number(CacheService.getScriptCache().get('instinct_collect:' + id) || 0);
+    if (lastCollect && Date.now() - lastCollect < ON_READ_COLLECT_MIN_INTERVAL_MS) return null;
+  } catch (ignored) {
+    // キャッシュなしで続行するだけ。
+  }
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return null;
   try {
@@ -2783,4 +2817,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };

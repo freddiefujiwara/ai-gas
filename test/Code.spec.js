@@ -1092,3 +1092,62 @@ describe('rss: Instinct replies only while unread', () => {
     expect(post({ token: TOKEN, action: 'mark_read', id: 'missing' }).ok).toBe(false);
   });
 });
+
+describe('session validation cache', () => {
+  const { createHash } = require('node:crypto');
+  const PAYLOAD = { email: 'owner@example.com', email_verified: 'true', aud: 'dummy-client' };
+
+  beforeEach(() => {
+    props.ALLOWED_EMAIL = 'owner@example.com';
+    props.GOOGLE_CLIENT_ID = 'dummy-client';
+    global.Utilities.computeDigest = (_algo, text) =>
+      [...createHash('sha256').update(String(text)).digest()].map((b) => (b > 127 ? b - 256 : b));
+    global.Utilities.DigestAlgorithm = { SHA_256: 'SHA_256' };
+    global.Utilities.Charset = { UTF_8: 'UTF_8' };
+    global.UrlFetchApp = {
+      fetch: vi.fn((url, options) => (url === BRIDGE_URL
+        ? bridgeFetch(url, options)
+        : { getResponseCode: () => 200, getContentText: () => JSON.stringify(PAYLOAD) })),
+    };
+  });
+
+  function statefulCache() {
+    const store = {};
+    global.CacheService = {
+      getScriptCache: () => ({
+        get: (k) => (k in store ? store[k] : null),
+        put: (k, v) => { store[k] = String(v); },
+      }),
+    };
+    return store;
+  }
+
+  it('reuses a positive validation for a short time instead of re-scanning the sheet', () => {
+    statefulCache();
+    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    expect(session.ok).toBe(true);
+
+    const sessionSheet = sheets.sessions;
+    const spy = vi.spyOn(sessionSheet, 'getDataRange');
+    expect(post({ sessionToken: session.sessionToken, action: 'ask', prompt: 'one' }).ok).toBe(true);
+    const scanned = spy.mock.calls.length;
+    expect(scanned).toBeGreaterThan(0);
+    spy.mockClear();
+    // 直後の呼び出しはキャッシュが効き、sessions シートを読まない。
+    expect(post({ sessionToken: session.sessionToken, action: 'ask', prompt: 'two' }).ok).toBe(true);
+    expect(get({ sessionToken: session.sessionToken, action: 'list' }).ok).toBe(true);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('never caches a negative result', () => {
+    statefulCache();
+    // 存在しないセッションは毎回シートで確かめて落とす。
+    expect(post({ sessionToken: 'no-such-session', action: 'ask', prompt: 'hi' }).ok).toBe(false);
+    expect(post({ sessionToken: 'no-such-session', action: 'ask', prompt: 'hi' }).ok).toBe(false);
+    const res = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    // 期限切れもキャッシュされず、時間を戻しても通らないまま。
+    vi.setSystemTime(new Date(Date.now() + 31 * 24 * 60 * 60 * 1000));
+    expect(post({ sessionToken: res.sessionToken, action: 'ask', prompt: 'hi' }).ok).toBe(false);
+  });
+});
