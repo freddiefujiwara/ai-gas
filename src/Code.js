@@ -1,3 +1,23 @@
+import {
+  DEFAULT_APP,
+  MUSE_SLACK_ENGINE,
+  TRANSLATE_MARKER,
+  appOf,
+  buildRssXml,
+  engineOf,
+  kindOf,
+  normalizeConversationSearch,
+  normalizeKind,
+  previewOf,
+  projectConversationDetail,
+  projectConversationList,
+  projectConversationRss,
+  projectConversationSearch,
+  rfc822,
+  targetConversationApp,
+  xmlEscape,
+} from './conversationReadModel.js';
+
 /**
  * ai-gas
  *
@@ -223,7 +243,6 @@ const INSTINCT_MAX_PROMPT_LENGTH = 20000;
 // The Slack engines: instinct (the agent's DM) and muse-slack
 // (Muse over the owner's private request channel). Both post
 // through Slack's official MCP server and collect thread replies.
-const MUSE_SLACK_ENGINE = 'muse-slack';
 const SLACK_ENGINES = ['instinct', MUSE_SLACK_ENGINE];
 // Muse's replies in the request channel are posted under the
 // owner's own Slack account, so the user id cannot tell them from
@@ -231,14 +250,6 @@ const SLACK_ENGINES = ['instinct', MUSE_SLACK_ENGINE];
 // text is what identifies them. It is stripped before storing.
 const MUSE_SLACK_REPLY_PREFIX = '【Muse】';
 const DAILY_ASK_LIMIT = 50;
-const LIST_LIMIT = 20;
-const RSS_LIMIT = 20;
-const SEARCH_QUERY_MAX = 100;
-const SEARCH_SNIPPET_BEFORE = 20;
-const SEARCH_SNIPPET_AFTER = 60;
-const RSS_UNREAD_LEGACY_HOURS = 24;
-const RSS_DESCRIPTION_LENGTH = 600;
-const FRONT_URL = 'https://freddiefujiwara.com/ai/';
 const POLL_HANDLER = 'collectReplies';
 const CLEANUP_HANDLER = 'cleanupOrphanAttachments';
 // One sweep trashes at most this many orphans, so a huge backlog
@@ -279,25 +290,6 @@ const REQUESTS_SHEET = 'requests';
 const MESSAGES_SHEET = 'messages';
 const SESSIONS_SHEET = 'sessions';
 const REQUESTS_HEADERS = ['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app', 'kind', 'read_at'];
-// Conversations belong to the app that created them. The web
-// front is 'ai'; other clients name themselves in the register
-// action. Rows written before the app column existed read back
-// empty and belong to 'ai', the only app there was.
-const DEFAULT_APP = 'ai';
-// Conversations also carry a kind: 'chat' (the default) or
-// 'translate' (the translate panel's requests). The default list
-// shows chats only, so translate requests stay out of the
-// conversation list; the translate screen lists its own history
-// with kind=translate. Rows written before the kind column
-// existed read back empty and are chats, except pre-kind
-// translate requests, which kindOf recognizes by the marker at
-// the start of their first outgoing message (no data migration).
-const DEFAULT_KIND = 'chat';
-const TRANSLATE_KIND = 'translate';
-// The marker the /ai front end's translate panel puts at the
-// start of every translate request it builds (TRANSLATE_MARKER
-// in the front's src/lib/translate.js).
-const TRANSLATE_MARKER = '【翻訳依頼】';
 const MAX_TITLE_LENGTH = 100;
 const MESSAGES_HEADERS = ['id', 'round', 'direction', 'text', 'at', 'msg_id', 'attachments'];
 const API_FOLDER_NAME = 'API';
@@ -643,45 +635,8 @@ function getSheet(name, headers) {
   return sheet;
 }
 
-// Requests created before the engine column existed (and every
-// Muse request) read back with an empty engine; they are Muse.
-function engineOf(request) {
-  if (request && request.engine === 'groq') return 'groq';
-  if (request && request.engine === 'instinct') return 'instinct';
-  if (request && request.engine === MUSE_SLACK_ENGINE) return MUSE_SLACK_ENGINE;
-  return 'muse';
-}
-
 function isSlackEngine(engine) {
   return SLACK_ENGINES.indexOf(engine) >= 0;
-}
-
-// Requests created before the app column existed read back with
-// an empty app; they belong to the web front, the only app there
-// was at the time.
-function appOf(request) {
-  return request && request.app ? String(request.app) : DEFAULT_APP;
-}
-
-// The kind a caller names in ask / register: only 'translate' is
-// special; anything else (including nothing) is a plain chat.
-function normalizeKind(kind) {
-  return kind === TRANSLATE_KIND ? TRANSLATE_KIND : DEFAULT_KIND;
-}
-
-// Requests created before the kind column existed read back with
-// an empty kind. They are chats, except translate requests from
-// before the column existed, whose first outgoing message starts
-// with the translate panel's marker; those read as translate so
-// the default list stays chat-only without migrating any rows.
-// firstOutText is that first outgoing message's full text when
-// the caller has it (the list does; a bare request row does not).
-function kindOf(request, firstOutText) {
-  if (request && request.kind) return normalizeKind(String(request.kind));
-  if (typeof firstOutText === 'string' && firstOutText.startsWith(TRANSLATE_MARKER)) {
-    return TRANSLATE_KIND;
-  }
-  return DEFAULT_KIND;
 }
 
 // One column's data values (header excluded), for checks that
@@ -2138,118 +2093,26 @@ function doResult(id, app, collect) {
   // A conversation is only visible to its own app; without an app
   // parameter the caller is the web front, which sees its own
   // ('ai') conversations and the pre-app legacy rows.
-  const target = app ? String(app) : DEFAULT_APP;
-  if (appOf(request) !== target) throw new Error('request not found');
+  if (appOf(request) !== targetConversationApp(app)) throw new Error('request not found');
   // The detail opens whatever the kind: kind only decides which
   // list a conversation appears in.
   const messages = collected ? formatMessages(collected.messageRows, id) : readMessages(id);
-  const firstOut = messages.find((m) => m.direction === 'out');
-  return {
-    ok: true,
-    id: request.id,
-    title: request.title ? String(request.title) : '',
-    engine: engineOf(request),
-    app: appOf(request),
-    kind: kindOf(request, firstOut ? String(firstOut.text || '') : ''),
-    status: request.status,
-    round: Number(request.round || 1),
-    created_at: request.created_at instanceof Date ? request.created_at.toISOString() : String(request.created_at),
-    last_activity_at: request.last_activity_at instanceof Date ? request.last_activity_at.toISOString() : String(request.last_activity_at),
-    messages,
-  };
+  return projectConversationDetail(request, messages);
 }
 
-function previewOf(text) {
-  const line = String(text || '').split('\n')[0].trim();
-  return line.slice(0, 50);
-}
-
-// Without a kind parameter the list is the conversation list:
-// chats only, so the translate panel's requests stay out of it.
-// kind=translate lists the translate history instead; kind=chat
-// names the default explicitly. Pre-kind rows are classified by
-// kindOf, which recognizes old translate requests by their
-// marker, so no rows need migrating.
+// The read model sees snapshots only; the handlers own Sheets access.
 function doList(app, kind) {
-  const target = app ? String(app) : DEFAULT_APP;
-  const wanted = kind ? normalizeKind(String(kind)) : DEFAULT_KIND;
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
-  const messageRows = readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS));
-  const firstOuts = new Map();
-  // The newest stored incoming message per request, so a client can
-  // tell "a reply I have not seen" apart from "a round I have seen".
-  const lastReplies = new Map();
-  messageRows.forEach((m) => {
-    if (m.direction === 'out' && !firstOuts.has(m.id)) firstOuts.set(m.id, String(m.text || ''));
-    if (m.direction === 'in' && m.msg_id) lastReplies.set(m.id, String(m.msg_id));
-  });
-  const previews = new Map();
-  firstOuts.forEach((text, id) => previews.set(id, previewOf(text)));
-  const requests = readRows(sheet)
-    .filter((r) => appOf(r) === target)
-    .filter((r) => kindOf(r, firstOuts.get(r.id)) === wanted)
-    .slice(-LIST_LIMIT)
-    .reverse()
-    .map((r) => ({
-      id: r.id,
-      title: r.title ? String(r.title) : '',
-      engine: engineOf(r),
-      app: appOf(r),
-      kind: kindOf(r, firstOuts.get(r.id)),
-      preview: previews.get(r.id) || '',
-      status: r.status,
-      round: Number(r.round || 1),
-      created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
-      last_activity_at: r.last_activity_at instanceof Date ? r.last_activity_at.toISOString() : String(r.last_activity_at),
-      last_reply_id: lastReplies.get(r.id) || '',
-    }));
-  return { ok: true, requests };
+  const messages = loadMessageRows();
+  return { ok: true, requests: projectConversationList(readRows(sheet), messages, app, kind) };
 }
 
-// Message-text search over one app/kind: the conversations whose
-// messages contain the query (case-insensitive, plain substring),
-// newest first, each with a snippet around the first match. Same
-// row shape as list plus snippet and matches.
 function doSearch(q, app, kind) {
-  const needle = String(q == null ? '' : q).trim().toLowerCase();
-  if (!needle) throw new Error('query is required');
-  if (needle.length > SEARCH_QUERY_MAX) throw new Error('query is too long');
-  const target = app ? String(app) : DEFAULT_APP;
-  const wanted = kind ? normalizeKind(String(kind)) : DEFAULT_KIND;
-  const firstOuts = new Map();
-  const hits = new Map();
-  readRows(getSheet(MESSAGES_SHEET, MESSAGES_HEADERS)).forEach((m) => {
-    if (m.direction === 'out' && !firstOuts.has(m.id)) firstOuts.set(m.id, String(m.text || ''));
-    const text = String(m.text || '');
-    const at = text.toLowerCase().indexOf(needle);
-    if (at < 0) return;
-    const hit = hits.get(m.id) || { matches: 0, snippet: '' };
-    hit.matches += 1;
-    if (!hit.snippet) {
-      const from = Math.max(0, at - SEARCH_SNIPPET_BEFORE);
-      hit.snippet = (from > 0 ? '…' : '') + text.slice(from, at + needle.length + SEARCH_SNIPPET_AFTER).replace(/\s+/g, ' ');
-    }
-    hits.set(m.id, hit);
-  });
-  const requests = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS))
-    .filter((r) => hits.has(r.id) && appOf(r) === target && kindOf(r, firstOuts.get(r.id)) === wanted)
-    .slice(-LIST_LIMIT)
-    .reverse()
-    .map((r) => ({
-      id: r.id,
-      title: r.title ? String(r.title) : '',
-      engine: engineOf(r),
-      app: appOf(r),
-      kind: kindOf(r, firstOuts.get(r.id)),
-      preview: previewOf(firstOuts.get(r.id) || ''),
-      status: r.status,
-      round: Number(r.round || 1),
-      created_at: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
-      last_activity_at: r.last_activity_at instanceof Date ? r.last_activity_at.toISOString() : String(r.last_activity_at),
-      matches: hits.get(r.id).matches,
-      snippet: hits.get(r.id).snippet,
-    }));
-  return { ok: true, requests };
+  // Reject invalid searches before opening either Sheet.
+  const needle = normalizeConversationSearch(q);
+  const messages = loadMessageRows();
+  const requests = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS));
+  return { ok: true, requests: projectConversationSearch(requests, messages, needle, app, kind) };
 }
 
 function doRename(id, title) {
@@ -2292,126 +2155,10 @@ function doDeleteRequest(id) {
 
 // ---------------------------------------------------------------- rss
 
-function xmlEscape(s) {
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-const RFC822_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const RFC822_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-// RSS pubDate, built from UTC getters with fixed English names so
-// the output never depends on the script's locale.
-function rfc822(date) {
-  const d = date instanceof Date ? date : new Date(date);
-  const pad = (n) => String(n).padStart(2, '0');
-  return (
-    RFC822_DAYS[d.getUTCDay()] + ', ' +
-    pad(d.getUTCDate()) + ' ' + RFC822_MONTHS[d.getUTCMonth()] + ' ' + d.getUTCFullYear() + ' ' +
-    pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes()) + ':' + pad(d.getUTCSeconds()) + ' GMT'
-  );
-}
-
-// The front end's last title fallback (chat.js formatDateTime):
-// "2026/11/25 5:47" in the owner's local time. Fixed to JST here so
-// the RSS title matches what the screen shows regardless of the
-// script's locale.
-function rssDateTitle(date) {
-  const d = date instanceof Date ? date : new Date(date);
-  if (Number.isNaN(d.getTime())) return '会話';
-  const jst = new Date(d.getTime() + 9 * 60 * 60 * 1000);
-  const pad = (n) => String(n).padStart(2, '0');
-  return jst.getUTCFullYear() + '/' + (jst.getUTCMonth() + 1) + '/' + jst.getUTCDate() +
-    ' ' + jst.getUTCHours() + ':' + pad(jst.getUTCMinutes());
-}
-
-function buildRssXml(items) {
-  const body = items.map((item) => [
-    '    <item>',
-    '      <title>' + xmlEscape(item.title) + '</title>',
-    '      <link>' + xmlEscape(item.link) + '</link>',
-    '      <guid isPermaLink="false">' + xmlEscape(item.guid) + '</guid>',
-    '      <pubDate>' + rfc822(item.pubDate) + '</pubDate>',
-    '      <description>' + xmlEscape(item.description) + '</description>',
-    '    </item>',
-  ].join('\n')).join('\n');
-  return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<rss version="2.0">',
-    '  <channel>',
-    '    <title>Muse 返信</title>',
-    '    <link>' + FRONT_URL + '</link>',
-    '    <description>ai-gas 経由で届いた Claude からの返信</description>',
-    body,
-    '  </channel>',
-    '</rss>',
-    '',
-  ].join('\n');
-}
-
-function threadUrl(id) {
-  return FRONT_URL + id;
-}
-
-// One item per collected reply, newest first, for conversations the
-// /ai front end can still show (their request row exists; a reply
-// whose request row is gone belongs to no on-screen thread and is
-// not listed). The title is resolved exactly the way the front
-// end's displayTitle resolves it — the rename title when set, else
-// the first outgoing line's preview, else the conversation's
-// created date — so the feed names match the screen. Each item
-// links to that conversation's own /ai/<id> URL so the reader can
-// jump straight to the thread.
-// Groq conversations are excluded: this feed is for Muse's replies.
 function doRss() {
-  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
-  const rows = readRows(sheet);
-  const requestRows = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS));
-  const requestsById = new Map(requestRows.map((r) => [r.id, r]));
-  const groqIds = new Set(requestRows.filter((r) => engineOf(r) === 'groq').map((r) => r.id));
-  // Instinct replies are listed only while unread: newer than the
-  // moment the owner last opened the conversation (read_at). A
-  // conversation with no read_at yet (older than the column) lists
-  // only the last RSS_UNREAD_LEGACY_HOURS hours, so the first deploy
-  // does not flood the feed.
-  const instinctReadAt = new Map(
-    requestRows.filter((r) => engineOf(r) === 'instinct').map((r) => [r.id, r.read_at ? new Date(r.read_at).getTime() : null]),
-  );
-  const legacyFrom = Date.now() - RSS_UNREAD_LEGACY_HOURS * 3600 * 1000;
-  const isUnreadInstinct = (m) => {
-    const readAt = instinctReadAt.get(m.id);
-    const t = (m.at instanceof Date ? m.at : new Date(m.at)).getTime();
-    return t > (readAt == null || Number.isNaN(readAt) ? legacyFrom : readAt);
-  };
-  const firstOutById = new Map();
-  rows.forEach((m) => {
-    if (m.direction === 'out' && !firstOutById.has(m.id)) firstOutById.set(m.id, String(m.text || ''));
-  });
-  const items = rows
-    .filter((m) => m.direction === 'in' && requestsById.has(m.id) && !groqIds.has(m.id) && (!instinctReadAt.has(m.id) || isUnreadInstinct(m)))
-    .map((m) => {
-      const at = m.at instanceof Date ? m.at : new Date(m.at);
-      const request = requestsById.get(m.id);
-      // Same order as the front end's displayTitle: rename title,
-      // then the first outgoing line, then the created date.
-      const name = (request.title && String(request.title).trim()) ||
-        previewOf(firstOutById.get(m.id) || '') ||
-        rssDateTitle(request.created_at);
-      const text = String(m.text || '');
-      return {
-        title: '返信: ' + name.slice(0, 50),
-        link: threadUrl(m.id),
-        guid: m.msg_id ? String(m.msg_id) : String(m.id) + '@' + at.toISOString(),
-        pubDate: at,
-        description: text.length > RSS_DESCRIPTION_LENGTH ? text.slice(0, RSS_DESCRIPTION_LENGTH) + '…' : text,
-      };
-    })
-    .sort((a, b) => b.pubDate.getTime() - a.pubDate.getTime())
-    .slice(0, RSS_LIMIT);
+  const rows = loadMessageRows();
+  const requests = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS));
+  const items = projectConversationRss(requests, rows, Date.now());
   const output = ContentService.createTextOutput(buildRssXml(items));
   output.setMimeType(ContentService.MimeType.XML);
   return output;

@@ -118,6 +118,10 @@ that request. These logs do not change client responses.
 
 - `npm test` — vitest with coverage
 - `npm run build` — bundle `src/` into `dist/` for clasp
+- `src/Code.js` owns Apps Script services and entry points.
+  `src/conversationReadModel.js` builds list, search, detail, and RSS
+  responses from stored rows. The build inlines that module before the
+  entry file so clasp still deploys one classic `Code.gs` script.
 - CI deploys branch pushes to the staging project and `main` to
   production (secrets: `CLASPRC_JSON`, `DEPLOYMENT_ID`,
   `STAGING_SCRIPT_ID`, `STAGING_DEPLOYMENT_ID`).
