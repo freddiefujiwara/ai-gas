@@ -1681,10 +1681,6 @@ function postToSlack(engine, text, threadTs) {
   return ts;
 }
 
-function postToInstinct(text, threadTs) {
-  return postToSlack('instinct', text, threadTs);
-}
-
 // The Slack ts values of this conversation's outgoing messages:
 // the first is the thread root instinct replies in, the rest are
 // follow-ups posted into the same thread. Collection skips all of
@@ -1694,10 +1690,6 @@ function slackOutTs(id, messageRows) {
   return rows
     .filter((m) => m.id === id && m.direction === 'out' && m.msg_id)
     .map((m) => String(m.msg_id));
-}
-
-function instinctOutTs(id, messageRows) {
-  return slackOutTs(id, messageRows);
 }
 
 // Rows stored before msg_id was written as text hold the Slack
@@ -1894,10 +1886,6 @@ function collectSlackOnRead(id) {
   } finally {
     lock.releaseLock();
   }
-}
-
-function collectInstinctOnRead(id) {
-  return collectSlackOnRead(id);
 }
 
 function checkDailyAskLimit(sheet) {
@@ -2174,21 +2162,6 @@ function doResult(id, app, collect) {
 function previewOf(text) {
   const line = String(text || '').split('\n')[0].trim();
   return line.slice(0, 50);
-}
-
-function firstOutTextById() {
-  const sheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
-  const map = new Map();
-  readRows(sheet).forEach((m) => {
-    if (m.direction === 'out' && !map.has(m.id)) map.set(m.id, String(m.text || ''));
-  });
-  return map;
-}
-
-function firstOutPreviewById() {
-  const map = new Map();
-  firstOutTextById().forEach((text, id) => map.set(id, previewOf(text)));
-  return map;
 }
 
 // Without a kind parameter the list is the conversation list:
