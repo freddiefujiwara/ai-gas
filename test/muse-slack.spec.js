@@ -325,12 +325,18 @@ describe('muse-slack conversations through the ask/answer API', () => {
     expect(mailPosts).toHaveLength(1);
     expect(mailPosts[0].action).toBe('bridge_send');
     expect(mailPosts[0].to).toBe('claude@example.com');
-    expect(mailPosts[0].subject).toContain('#muse');
+    expect(mailPosts[0].subject).toBe('zegs.slack.com の #muse に未返信のリクエストがあります');
+    expect(mailPosts[0].message).toContain('未返信のスレッドに確実に返信してください');
+    expect(mailPosts[0].message).toContain('新しいリクエストです。');
     expect(mailPosts[0].message).toContain(res.id);
     expect(mailPosts[0].message).not.toContain('secret-ish request');
     const ans = post({ token: TOKEN, action: 'answer', id: res.id, text: 'follow up' });
     expect(ans.ok).toBe(true);
     expect(mailPosts).toHaveLength(2);
+    expect(mailPosts[1].subject).toBe('zegs.slack.com の #muse に未返信のリクエストがあります');
+    expect(mailPosts[1].message).toContain('会話の続きです。');
+    expect(mailPosts[1].message).toContain(res.id);
+    expect(mailPosts[1].message).not.toContain('follow up');
   });
 
   it('still accepts the request when the mail nudge fails', () => {

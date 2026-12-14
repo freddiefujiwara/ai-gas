@@ -1914,14 +1914,16 @@ function checkDailyAskLimit(sheet) {
 // can beat the periodic Slack check. Slack stays the source of
 // truth (the request text is not included), and a mail failure
 // never fails the request itself.
-function notifyClaudeSlackByMail(id) {
+function notifyClaudeSlackByMail(id, isNew) {
   try {
     const sent = gmailBridgeCall('bridge_send', {
       id: 'muse-slack-notify',
       round: 1,
       to: getMuseEmail(),
-      subject: 'zegs.slack.com の #muse を確認してください',
-      message: 'zegs.slack.com の #muse を確認してください。\n会話ID: ' + id,
+      subject: 'zegs.slack.com の #muse に未返信のリクエストがあります',
+      message: 'zegs.slack.com の #muse を確認の上、未返信のスレッドに確実に返信してください。\n'
+        + (isNew ? '新しいリクエストです。' : '会話の続きです。')
+        + '\n会話ID: ' + id,
     });
     if (!sent.ok || sent.sent !== true) throw new Error('Gmail bridge could not send the notification');
   } catch (err) {
@@ -1940,7 +1942,7 @@ function doSlackAsk(engine, text, kind, attachments) {
   sheet.appendRow([id, now.toISOString(), 'pending', 1, now.toISOString(), '', engine, DEFAULT_APP, normalizeKind(kind)]);
   appendMessage(id, 1, 'out', text, now, ts, attachments);
   syncPollingTrigger(true);
-  if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(id);
+  if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(id, true);
   return { ok: true, id, status: 'pending', round: 1, engine };
 }
 
@@ -1959,7 +1961,7 @@ function doSlackAnswer(sheet, request, body, attachments) {
   updateRequest(sheet, request, { status: 'pending', round, last_activity_at: now.toISOString() });
   appendMessage(request.id, round, 'out', body, now, ts, attachments);
   syncPollingTrigger(true);
-  if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(request.id);
+  if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(request.id, false);
   return { ok: true, id: request.id, status: 'pending', round, engine };
 }
 
