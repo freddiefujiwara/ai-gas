@@ -584,6 +584,92 @@ describe('delete', () => {
   });
 });
 
+describe('delete_all', () => {
+  it('removes every conversation of the kind, beyond the 20-row list cap', () => {
+    for (let i = 1; i <= 25; i++) {
+      post({
+        token: TOKEN, action: 'register', kind: 'translate',
+        prompt: `Dummy translate ${i}`, answer: `Dummy answer ${i}`,
+      });
+    }
+    const a = post({ token: TOKEN, action: 'register', prompt: 'Dummy chat A', answer: 'Answer A' });
+    const b = post({ token: TOKEN, action: 'register', prompt: 'Dummy chat B', answer: 'Answer B' });
+    // the list the front end accumulates is capped at 20 rows
+    expect(get({ token: TOKEN, action: 'list', kind: 'translate' }).requests).toHaveLength(20);
+
+    const res = post({ token: TOKEN, action: 'delete_all', kind: 'translate' });
+    expect(res).toEqual({ ok: true, kind: 'translate', deleted: 25 });
+
+    expect(get({ token: TOKEN, action: 'list', kind: 'translate' }).requests).toHaveLength(0);
+    const chats = get({ token: TOKEN, action: 'list' });
+    expect(chats.requests.map((r) => r.id).sort()).toEqual([a.id, b.id].sort());
+    const remainingIds = new Set(sheets.messages.rows.slice(1).map((r) => r[0]));
+    expect([...remainingIds].sort()).toEqual([a.id, b.id].sort());
+  });
+
+  it('defaults to the chat kind when kind is omitted', () => {
+    post({ token: TOKEN, action: 'register', prompt: 'Dummy chat', answer: 'Answer' });
+    post({ token: TOKEN, action: 'register', kind: 'translate', prompt: 'Dummy translate', answer: 'Answer' });
+
+    const res = post({ token: TOKEN, action: 'delete_all' });
+    expect(res).toEqual({ ok: true, kind: 'chat', deleted: 1 });
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(0);
+    expect(get({ token: TOKEN, action: 'list', kind: 'translate' }).requests).toHaveLength(1);
+  });
+
+  it('classifies pre-kind rows by the translate marker, like list does', () => {
+    const requestsSheet = makeSheet('requests');
+    requestsSheet.rows.push(['id', 'created_at', 'status', 'round', 'last_activity_at', 'title', 'engine', 'app']);
+    requestsSheet.rows.push(['legacy-t', '2026-11-25T00:00:00.000Z', 'replied', 1, '2026-11-25T00:00:00.000Z', '', 'groq', 'ai']);
+    requestsSheet.rows.push(['legacy-c', '2026-11-25T01:00:00.000Z', 'replied', 1, '2026-11-25T01:00:00.000Z', '', 'groq', 'ai']);
+    sheets.requests = requestsSheet;
+    const messagesSheet = makeSheet('messages');
+    messagesSheet.rows.push(['id', 'round', 'direction', 'text', 'at', 'msg_id', 'attachments']);
+    messagesSheet.rows.push(['legacy-t', 1, 'out', '【翻訳依頼】dummy translate request', '2026-11-25T00:00:00.000Z', '', '']);
+    messagesSheet.rows.push(['legacy-t', 1, 'in', 'Dummy translation', '2026-11-25T00:01:00.000Z', '', '']);
+    messagesSheet.rows.push(['legacy-c', 1, 'out', 'Dummy chat question', '2026-11-25T01:00:00.000Z', '', '']);
+    messagesSheet.rows.push(['legacy-c', 1, 'in', 'Dummy chat answer', '2026-11-25T01:01:00.000Z', '', '']);
+    sheets.messages = messagesSheet;
+
+    const res = post({ token: TOKEN, action: 'delete_all', kind: 'translate' });
+    expect(res).toEqual({ ok: true, kind: 'translate', deleted: 1 });
+    expect(requestsSheet.rows.slice(1).map((r) => r[0])).toEqual(['legacy-c']);
+    expect(messagesSheet.rows.slice(1).map((r) => r[0])).toEqual(['legacy-c', 'legacy-c']);
+  });
+
+  it('reports deleted:0 when nothing matches and deletes nothing', () => {
+    post({ token: TOKEN, action: 'register', prompt: 'Dummy chat', answer: 'Answer' });
+    const res = post({ token: TOKEN, action: 'delete_all', kind: 'translate' });
+    expect(res).toEqual({ ok: true, kind: 'translate', deleted: 0 });
+    expect(get({ token: TOKEN, action: 'list' }).requests).toHaveLength(1);
+  });
+
+  it('trashes the Drive files of the deleted conversations', () => {
+    post({ token: TOKEN, action: 'ask', kind: 'translate', prompt: 'Dummy translate with image' });
+    bridgeReplies = [bridgeReply({
+      id: 'reply-1', message: 'With image',
+      attachments: [{ name: 'dummy.png', contentType: 'image/png', dataBase64: b64('x') }],
+    })];
+    Code.collectReplies();
+    expect(driveFiles['file-1'].trashed).toBe(false);
+
+    const res = post({ token: TOKEN, action: 'delete_all', kind: 'translate' });
+    expect(res.deleted).toBe(1);
+    expect(driveFiles['file-1'].trashed).toBe(true);
+  });
+
+  it('stops the polling trigger when the last pending request is deleted', () => {
+    post({ token: TOKEN, action: 'ask', kind: 'translate', prompt: 'Dummy pending' });
+    expect(triggers.length).toBe(1);
+    post({ token: TOKEN, action: 'delete_all', kind: 'translate' });
+    expect(triggers.length).toBe(0);
+  });
+
+  it('requires authentication', () => {
+    expect(post({ action: 'delete_all', kind: 'translate' }).ok).toBe(false);
+  });
+});
+
 describe('list title/preview and result title', () => {
   it('returns title and the first outgoing line as preview', () => {
     const { id } = post({ token: TOKEN, action: 'ask', prompt: 'First line dummy\nsecond line' });

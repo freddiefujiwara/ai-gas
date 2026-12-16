@@ -16,7 +16,7 @@
 - POST で action が無く `p` / `prompt` のみ、または生テキスト → Groq 窓口
 - POST の生テキストは JSON.parse に失敗した場合のみ Groq 扱い（muse-gas の doPost は
   JSON 前提なので、parse 失敗→Groq フォールバックで両立できる）
-- action あり → Muse 橋（従来どおり: ask / answer / rename / delete /
+- action あり → Muse 橋（従来どおり: ask / answer / rename / delete / delete_all /
   exchange_session、GET は result / list / rss）
 
 ## 認証（トークンは用途別に分離）
