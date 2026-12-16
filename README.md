@@ -40,6 +40,7 @@ attachments).
 | POST | `{token, action:"rename", id, title}` | `{ok, id, title}` (max 100 chars; empty clears the name) |
 | POST | `{token, action:"mark_read", id}` | `{ok, id, read_at}` (the owner opened the conversation; Instinct replies stop showing in the RSS feed. Not activity) |
 | POST | `{token, action:"delete", id}` | `{ok, id}` (removes the sheet rows and trashes the conversation's attachment files; the mail thread itself is not deleted) |
+| POST | `{token, action:"delete_all", kind}` | `{ok, kind, deleted}` (removes every conversation of the kind — `chat` when omitted — for the calling app, beyond the 20-row list cap, with its messages and attachment files; `app` scopes like `list`) |
 | GET | `?token=...&action=result&id=...` | request status, `engine`, `title` + full message history; each message carries `attachments` (imported reply images as `{name, url, fileId}`, empty when none) |
 | GET | `?token=...&action=list` | recent requests with `engine`, `title` and a `preview` (first outgoing line, max 50 chars; no full message bodies) |
 | POST | `{action:"exchange_session", idToken}` | `{ok, sessionToken, expiresAt}` — Google ID token exchange for the web front end; only `ALLOWED_EMAIL` accounts pass |

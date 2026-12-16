@@ -2153,6 +2153,54 @@ function doDeleteRequest(id) {
   return { ok: true, id: request.id };
 }
 
+// Bulk delete: every conversation of one app and kind, with its
+// messages and imported attachment files. The front end's list is
+// capped at LIST_LIMIT rows, so a per-id "delete all" driven from
+// the screen can never reach older rows and they come back on the
+// next load; this action removes the whole kind server-side in one
+// call and reports how many conversations went away. Locked so a
+// concurrent collect/ask cannot interleave with the row deletes;
+// rows come out from the bottom so row numbers stay valid.
+function doDeleteAll(app, kind) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) throw new Error('delete busy');
+  try {
+    const target = targetConversationApp(app);
+    const wanted = normalizeKind(kind);
+    const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
+    const messagesSheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
+    const requests = readRows(sheet);
+    const messageRows = readRows(messagesSheet);
+    // The same first-outgoing map the read model builds, so pre-kind
+    // rows classify by the translate marker exactly as in list.
+    const firstOutgoing = new Map();
+    messageRows.forEach((m) => {
+      if (m.direction === 'out' && !firstOutgoing.has(m.id)) {
+        firstOutgoing.set(m.id, String(m.text || ''));
+      }
+    });
+    const doomed = requests.filter(
+      (r) => appOf(r) === target && kindOf(r, firstOutgoing.get(r.id)) === wanted,
+    );
+    if (doomed.length === 0) return { ok: true, kind: wanted, deleted: 0 };
+    const doomedIds = new Set(doomed.map((r) => r.id));
+    const doomedMessages = messageRows.filter((m) => doomedIds.has(m.id));
+    doomedMessages.forEach((m) => trashAttachmentFiles(parseAttachments(m.attachments)));
+    doomedMessages
+      .map((m) => m._row)
+      .sort((a, b) => b - a)
+      .forEach((row) => messagesSheet.deleteRow(row));
+    doomed
+      .map((r) => r._row)
+      .sort((a, b) => b - a)
+      .forEach((row) => sheet.deleteRow(row));
+    syncPollingTrigger(hasCollectableRequests());
+    return { ok: true, kind: wanted, deleted: doomed.length };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // ---------------------------------------------------------------- rss
 
 function doRss() {
@@ -2487,6 +2535,7 @@ export function doPost(e) {
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
       if (body.action === 'mark_read') return jsonOut(doMarkRead(body.id));
       if (body.action === 'delete') return jsonOut(doDeleteRequest(body.id));
+      if (body.action === 'delete_all') return jsonOut(doDeleteAll(body.app, body.kind));
       if (body.action === 'attachment_ids') return jsonOut(doAttachmentIds());
       return fail(new Error('unknown action'));
     } catch (err) {
@@ -2539,4 +2588,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS };
