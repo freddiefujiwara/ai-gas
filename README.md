@@ -15,6 +15,30 @@ windows, merged from the former muse-gas and groq-gas.
 
 See `DESIGN.md` for the design and the decisions behind it.
 
+## Duet chat setup
+
+Duet is a fourth /ai chat recipient (not available for translation). The
+authenticated primary chat list advertises `capabilities.duet: true`
+only when the existing Slack token and both Duet properties are configured.
+Set these script properties only after the destination and sender have been
+verified independently:
+
+- `SLACK_DUET_CHANNEL_ID`: ID of the private `#duet` channel, distinct from
+  the existing Muse and Instinct destinations. The token needs permission
+  to look up the private channel, post, and read its threads. Sending and
+  collecting verify the channel ID, name and privacy through Slack.
+- `SLACK_DUET_REPLY_USER_ID`: Slack user identity that authors replies in
+  that channel. Every reply must begin with `【Duet】` and contain text; the
+  prefix is reserved and rejected in outgoing chat requests even if the
+  reply author uses the same Slack identity. Replies are only accepted
+  from the configured sender in the stored thread. Duet is excluded from
+  the legacy Muse RSS feed.
+
+Start via `action: "ask", engine: "duet", kind: "chat"`; for follow-ups
+use the stored ID with `action: "answer", engine: "duet"`. With missing
+configuration or an unexpected destination, the API never routes to
+another engine or channel. Do not print or commit property values.
+
 ## Muse window API
 
 Every call needs the `API_TOKEN` script property, or a web session
