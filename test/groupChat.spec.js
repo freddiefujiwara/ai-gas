@@ -48,6 +48,14 @@ describe('group chat', () => {
     expect(JSON.stringify(f.sheets.group_chat_records.rows)).not.toContain('日記');
   });
 
+  it('preserves leading Markdown indentation before detecting mentions', () => {
+    expect(create().ok).toBe(true);
+    const text = '    @all\n「@Muse」と書かれていました。';
+    expect(send(text).message).toMatchObject({ text, deliveries: [] });
+    expect(read().messages[0].text).toBe(text);
+    expect(f.writes.map((w) => w.channel)).toEqual(['CGROUP', 'CGROUP']);
+  });
+
   it('writes Drive references before posting/linking and retains them for legacy orphan cleanup', () => {
     expect(create().ok).toBe(true);
     f.files.set('img-dummy', { name: '@all.png', mime: 'image/png' });

@@ -37,7 +37,7 @@ export function groupMentions(text) {
     }
     if (edge) { fence = edge[1]; inline = 0; continue; }
     if (/^\s*>|^ {4}|^\t/.test(line)) continue;
-    const readable = line.replace(/!?(?:\[[^\]]*\])\([^)]*\)|<[^>]*>|\b(?:https?:\/\/|www\.)\S+|\b[^\s/]*[/\\][^\s]+/gi, ' ');
+    const readable = line.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"|!?(?:\[[^\]]*\])\([^)]*\)|<[^>]*>|\b(?:https?:\/\/|www\.)\S+|\b[^\s/]*[/\\][^\s]+/gi, ' ');
     const pieces = readable.split(/(`+)/);
     for (let i = 0; i < pieces.length; i++) {
       if (i % 2) {
@@ -198,9 +198,9 @@ export function createGroupChat(deps) {
   function send(room, args, settings) {
     const id = groupId(args.clientMessageId);
     const stableId = room.id + ':' + id;
-    const text = typeof args.text === 'string' ? args.text.trim() : '';
+    const text = typeof args.text === 'string' ? args.text : '';
     if (text.length > GROUP_MAX_RECIPIENT_REQUEST) throw new Error('text is too long');
-    if (!text && !(Array.isArray(args.attachments) && args.attachments.length)) throw new Error('text is empty');
+    if (!text.trim() && !(Array.isArray(args.attachments) && args.attachments.length)) throw new Error('text is empty');
     const inputAttachments = Array.isArray(args.attachments) ? args.attachments.map((a) => a?.fileId) : [];
     if (args.attachments != null && !Array.isArray(args.attachments)) throw new Error('invalid attachments');
     const existing = load('msg', stableId);
