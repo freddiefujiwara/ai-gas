@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { groupMentions } from '../src/groupChat.js';
+import { doGet } from '../src/Code.js';
 import { installGroupFixture } from './helpers/groupFixture.js';
 
 const roomId = 'group-uuid-0001';
@@ -204,5 +205,32 @@ describe('group chat', () => {
     expect(api({ action: 'list' }, 'GET').requests).toHaveLength(1);
     expect(api({ action: 'delete_all', kind: 'chat' }).deleted).toBe(1);
     expect(api({ action: 'list' }, 'GET').requests).toEqual([]);
+  });
+
+  it('lists group replies in the RSS feed with sender, link and stable guid', () => {
+    f.settings.RSS_TOKEN = 'rss-dummy';
+    const rss = () => doGet({ parameter: { action: 'rss', token: 'rss-dummy' } }).text;
+    expect(create().ok).toBe(true);
+    expect(send('@all 質問').ok).toBe(true);
+    const duetParent = f.writes.find((w) => w.channel === 'CDUET');
+    const instinctParent = f.writes.find((w) => w.channel === 'DINSTINCT');
+    f.addReply('CDUET', duetParent.ts, '【Duet・受付】受付だけ', 'UDUET');
+    f.addReply('DINSTINCT', instinctParent.ts, 'Instinctの答え', 'UINSTINCT');
+    f.addReply('CDUET', duetParent.ts, '【Duet】（本回答）Duetの答え', 'UDUET');
+    expect(read().messages.map((m) => m.author)).toContain('duet');
+    const text = rss();
+    expect(text).toContain('<title>返信: 【Duet】テストの会話</title>');
+    expect(text).toContain('<title>返信: 【Instinct】テストの会話</title>');
+    expect(text).toContain('Duetの答え');
+    expect(text).toContain('Instinctの答え');
+    expect(text).not.toContain('受付だけ');
+    expect(text).toContain('<link>https://freddiefujiwara.com/ai/' + roomId + '/group</link>');
+    expect(text).toContain('<guid isPermaLink="false">group:' + roomId + ':');
+    // Newest first, and a second fetch yields the same guids (no dupes).
+    expect(text.indexOf('Duetの答え')).toBeLessThan(text.indexOf('Instinctの答え'));
+    expect(rss()).toBe(text);
+    // Deleted groups leave the feed.
+    expect(api({ action: 'group_delete', groupId: roomId }).ok).toBe(true);
+    expect(rss()).not.toContain('Duetの答え');
   });
 });

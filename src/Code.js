@@ -16,6 +16,7 @@ import {
   projectConversationDetail,
   projectConversationList,
   projectConversationRss,
+  projectGroupRss,
   projectConversationSearch,
   rfc822,
   targetConversationApp,
@@ -2345,10 +2346,55 @@ function doDeleteAll(app, kind) {
 
 // ---------------------------------------------------------------- rss
 
+// Group reply bodies live in the Slack group thread, not in the
+// record sheet, so fetch the relayed texts for the newest group
+// replies. A Slack failure only drops the body text, never the
+// whole feed.
+function groupRssItems() {
+  const settings = groupConfig();
+  if (!settings) return [];
+  let records;
+  try { records = groupRecordRows(); } catch { return []; }
+  const roots = new Map(records
+    .filter((r) => r.kind === 'root' && r.channel === settings.channel && r.ts && !r.deleted)
+    .map((r) => [r.id, r]));
+  const wanted = records
+    .filter((r) => r.kind === 'reply' && r.ts && r.state !== 'receipt' && roots.has(r.groupId))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .slice(0, 20);
+  const texts = new Map();
+  const byGroup = new Map();
+  wanted.forEach((r) => {
+    if (!byGroup.has(r.groupId)) byGroup.set(r.groupId, new Set());
+    byGroup.get(r.groupId).add(r.ts);
+  });
+  byGroup.forEach((tsSet, groupId) => {
+    const root = roots.get(groupId);
+    let cursor = '';
+    try {
+      for (let page = 0; page < 10 && tsSet.size; page++) {
+        const result = slackCall('conversations.replies', {
+          channel: settings.channel, ts: root.ts, limit: '50',
+          ...(cursor ? { cursor } : {}),
+        });
+        (result.messages || []).forEach((m) => {
+          if (tsSet.has(m.ts)) { texts.set(m.ts, String(m.text || '')); tsSet.delete(m.ts); }
+        });
+        cursor = result.response_metadata?.next_cursor || '';
+        if (!cursor) break;
+      }
+    } catch { /* body text only; the item still appears */ }
+  });
+  return projectGroupRss(
+    records.filter((r) => r.kind !== 'root' || r.channel === settings.channel),
+    texts,
+  );
+}
+
 function doRss() {
   const rows = loadMessageRows();
   const requests = readRows(getSheet(REQUESTS_SHEET, REQUESTS_HEADERS));
-  const items = projectConversationRss(requests, rows, Date.now());
+  const items = projectConversationRss(requests, rows, Date.now(), groupRssItems());
   const output = ContentService.createTextOutput(buildRssXml(items));
   output.setMimeType(ContentService.MimeType.XML);
   return output;
