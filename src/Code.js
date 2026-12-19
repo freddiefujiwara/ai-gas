@@ -2651,7 +2651,7 @@ function errorText_(e) {
 
 const GROUP_RECORDS_SHEET = 'group_chat_records';
 const GROUP_RECORD_HEADERS = ['key', 'record_json'];
-const GROUP_ACTIONS = ['group_list', 'group_create', 'group_read', 'group_send', 'group_delete'];
+const GROUP_ACTIONS = ['group_list', 'group_create', 'group_read', 'group_snapshot', 'group_send', 'group_delete'];
 const GROUP_SLACK_ENGINES = { muse: MUSE_SLACK_ENGINE, instinct: 'instinct', duet: DUET_ENGINE };
 
 function isGroupAction(action) {

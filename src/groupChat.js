@@ -340,13 +340,14 @@ export function createGroupChat(deps) {
     }
   }
 
-  function read(room, settings, args) {
-    const root = rootFor(room);
+  function read(room, settings, args, snapshot = false) {
+    const root = snapshot ? room.ts : rootFor(room);
+    if (!root) throw new Error('group creation unconfirmed');
     const rows = load('groupRows', room.id);
     const outgoing = rows.filter((r) => r.kind === 'msg');
     const relays = new Map(rows.filter((r) => r.kind === 'reply').map((r) => [r.id, r]));
     const cursor = groupCursor(args.cursor);
-    if (!cursor) collect(room, outgoing, relays, settings);
+    if (!snapshot && !cursor) collect(room, outgoing, relays, settings);
     const page = replyPage(room.channel, root, cursor);
     const byTs = new Map([...outgoing, ...relays.values()].filter((r) => r.ts).map((r) => [r.ts, r]));
     // A read can reconcile an acknowledged Slack post whose HTTP response
@@ -357,9 +358,12 @@ export function createGroupChat(deps) {
       if (!groupSlackMessage(m, room.channel, root) || m.user !== owner()) continue;
       const row = pending.get(String(m.text || '').split('\n').pop());
       if (!row) continue;
-      row.ts = m.ts;
-      save(row);
-      byTs.set(m.ts, row);
+      if (snapshot) byTs.set(m.ts, { ...row, ts: m.ts }); // Recognize the message without persisting recovery.
+      else {
+        row.ts = m.ts;
+        save(row);
+        byTs.set(m.ts, row);
+      }
       pending.delete(groupMark('msg', row.id));
     }
     const messages = page.messages.flatMap((m) => {
@@ -408,7 +412,9 @@ export function createGroupChat(deps) {
       save(room);
       return { ok: true, deleted: room.id };
     }
-    if (action === 'group_read') return read(room, settings, args);
+    if (action === 'group_read' || action === 'group_snapshot') {
+      return read(room, settings, args, action === 'group_snapshot');
+    }
     if (action === 'group_send') return send(room, args, settings);
     throw new Error('unknown group action');
   };
