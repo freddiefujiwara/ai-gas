@@ -173,13 +173,29 @@ describe('group chat', () => {
     expect(create().ok).toBe(true);
     const list = api({ action: 'list' }, 'GET');
     expect(list.requests).toEqual([expect.objectContaining({
-      id: roomId, title: 'テストの会話', engine: 'group', status: 'group', kind: 'chat',
+      id: roomId, title: 'テストの会話', engine: 'group', status: 'sent', round: 1, kind: 'chat',
     })]);
     // Without a web session (API token only) groups stay out of the list.
     expect(api({ action: 'list', sessionToken: '', token: f.settings.API_TOKEN }, 'GET').requests).toEqual([]);
     expect(api({ action: 'delete', id: roomId })).toEqual({ ok: true, id: roomId });
     expect(api({ action: 'list' }, 'GET').requests).toEqual([]);
     expect(api({ action: 'delete', id: roomId }).ok).toBe(false);
+  });
+
+  it('list row status follows delivery/reply state like a normal conversation', () => {
+    expect(create().ok).toBe(true);
+    const row = () => api({ action: 'list' }, 'GET').requests[0];
+    expect(row()).toMatchObject({ status: 'sent', round: 1 });
+    expect(send('@Duet 質問').ok).toBe(true);
+    expect(row()).toMatchObject({ status: 'pending', round: 1 });
+    expect(row().last_reply_id).toBeUndefined();
+    const parent = f.writes.find((w) => w.channel === 'CDUET');
+    f.addReply('CDUET', parent.ts, '【Duet】（本回答）答え', 'UDUET');
+    expect(read().messages.map((m) => m.text)).toEqual(['@Duet 質問', '答え']);
+    expect(row()).toMatchObject({ status: 'replied', round: 1 });
+    expect(row().last_reply_id).toBeTruthy();
+    expect(send('@Duet 続き', { clientMessageId: 'message-uuid-0002' }).ok).toBe(true);
+    expect(row()).toMatchObject({ status: 'pending', round: 2 });
   });
 
   it('delete_all for chat tombstones groups too, translate delete_all does not', () => {

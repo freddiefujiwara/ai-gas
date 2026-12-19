@@ -2767,23 +2767,41 @@ function newGroupHandler() {
 }
 
 // Group rooms projected into the request-list shape (engine 'group').
+// Status/round/last_reply_id use the same vocabulary as normal
+// conversations so the list row and unread logic need no group case:
+// outstanding deliveries -> 'pending', a reply with nothing
+// outstanding -> 'replied', record-only (no mentions) -> 'sent'.
 function groupRequestRows() {
   const settings = groupConfig();
   if (!settings) return [];
-  return groupRecordRows()
+  const records = groupRecordRows();
+  return records
     .filter((row) => row.kind === 'root' && row.channel === settings.channel && row.ts && !row.deleted)
-    .map((row) => ({
-      id: row.id,
-      title: row.title,
-      engine: 'group',
-      app: DEFAULT_APP,
-      kind: DEFAULT_KIND,
-      preview: '',
-      status: 'group',
-      round: 1,
-      created_at: row.updatedAt,
-      last_activity_at: row.updatedAt,
-    }));
+    .map((row) => {
+      const msgs = records.filter((r) => r.kind === 'msg' && r.groupId === row.id)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      const replies = records.filter((r) => r.kind === 'reply' && r.groupId === row.id && r.ts)
+        .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      const deliveries = msgs.flatMap((m) => m.deliveries || []);
+      const outstanding = deliveries.some((d) => !['final', 'reply', 'failed'].includes(d.state));
+      const status = outstanding ? 'pending' : replies.length ? 'replied' : 'sent';
+      const lastReply = replies[replies.length - 1];
+      const activity = [row.updatedAt, ...msgs.map((m) => m.createdAt), ...replies.map((r) => r.createdAt)]
+        .filter(Boolean).sort().pop() || row.updatedAt;
+      return {
+        id: row.id,
+        title: row.title,
+        engine: 'group',
+        app: DEFAULT_APP,
+        kind: DEFAULT_KIND,
+        preview: '',
+        status,
+        round: Math.max(1, msgs.length),
+        created_at: msgs[0]?.createdAt || row.updatedAt,
+        last_activity_at: activity,
+        ...(status === 'replied' && lastReply ? { last_reply_id: String(lastReply.ts || lastReply.id) } : {}),
+      };
+    });
 }
 
 function tombstoneAllGroups() {
