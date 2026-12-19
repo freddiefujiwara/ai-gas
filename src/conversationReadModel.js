@@ -1,5 +1,6 @@
 // Read-only projections of stored conversation rows. No Google Apps
 // Script services are needed here; the entry handlers supply the rows.
+const DUET_ENGINE = 'duet';
 const MUSE_SLACK_ENGINE = 'muse-slack';
 const LIST_LIMIT = 20;
 const RSS_LIMIT = 20;
@@ -33,6 +34,7 @@ const TRANSLATE_MARKER = '【翻訳依頼】';
 // Requests created before the engine column existed (and every
 // Muse request) read back with an empty engine; they are Muse.
 function engineOf(request) {
+  if (request && request.engine === DUET_ENGINE) return DUET_ENGINE;
   if (request && request.engine === 'groq') return 'groq';
   if (request && request.engine === 'instinct') return 'instinct';
   if (request && request.engine === MUSE_SLACK_ENGINE) return MUSE_SLACK_ENGINE;
@@ -260,10 +262,13 @@ function threadUrl(id) {
 // created date — so the feed names match the screen. Each item
 // links to that conversation's own /ai/<id> URL so the reader can
 // jump straight to the thread.
-// Groq conversations are excluded: this feed is for Muse's replies.
+// Groq and Duet stay out of the legacy replies feed.
 function projectConversationRss(requestRows, rows, now) {
   const requestsById = new Map(requestRows.map((r) => [r.id, r]));
-  const groqIds = new Set(requestRows.filter((r) => engineOf(r) === 'groq').map((r) => r.id));
+  const excludedIds = new Set(requestRows.filter((r) => {
+    const engine = engineOf(r);
+    return engine === 'groq' || engine === DUET_ENGINE;
+  }).map((r) => r.id));
   // Instinct replies are listed only while unread: newer than the
   // moment the owner last opened the conversation (read_at). A
   // conversation with no read_at yet (older than the column) lists
@@ -281,7 +286,7 @@ function projectConversationRss(requestRows, rows, now) {
   const firstOutById = new Map();
   rows.forEach((m) => rememberFirstOutgoing(firstOutById, m));
   return rows
-    .filter((m) => m.direction === 'in' && requestsById.has(m.id) && !groqIds.has(m.id) && (!instinctReadAt.has(m.id) || isUnreadInstinct(m)))
+    .filter((m) => m.direction === 'in' && requestsById.has(m.id) && !excludedIds.has(m.id) && (!instinctReadAt.has(m.id) || isUnreadInstinct(m)))
     .map((m) => {
       const at = m.at instanceof Date ? m.at : new Date(m.at);
       const request = requestsById.get(m.id);
@@ -305,6 +310,7 @@ function projectConversationRss(requestRows, rows, now) {
 
 export {
   DEFAULT_APP,
+  DUET_ENGINE,
   MUSE_SLACK_ENGINE,
   TRANSLATE_MARKER,
   appOf,

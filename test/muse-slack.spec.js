@@ -353,3 +353,95 @@ describe('muse-slack conversations through the ask/answer API', () => {
     expect(mailPosts).toHaveLength(0);
   });
 });
+
+describe('Duet chat routing', () => {
+  let destination;
+  let routeCalls;
+  let responseChannel;
+  beforeEach(() => {
+    props.SLACK_DUET_CHANNEL_ID = 'GDUET';
+    props.SLACK_DUET_REPLY_USER_ID = 'UDUET';
+    destination = { id: 'GDUET', name: 'duet', is_private: true };
+    routeCalls = [];
+    responseChannel = undefined;
+    const previous = global.UrlFetchApp.fetch.getMockImplementation();
+    global.UrlFetchApp.fetch.mockImplementation((url, options) => {
+      routeCalls.push({ url, channel: options.payload && options.payload.channel });
+      const reply = (data) => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify(data) });
+      if (url.endsWith('/conversations.info')) return reply({ ok: true, channel: destination });
+      if (url.endsWith('/conversations.replies') && responseChannel) {
+        return reply({ ok: true, channel: responseChannel, messages: threadMessages });
+      }
+      return previous(url, options);
+    });
+  });
+
+  const askDuet = (extra = {}) => post({
+    token: TOKEN, action: 'ask', engine: 'duet', prompt: 'hello Duet', ...extra,
+  });
+
+  it('advertises Duet only for the authenticated primary chat list with valid config', () => {
+    expect(get({ token: TOKEN, action: 'list' }).capabilities).toEqual({ duet: true });
+    expect(get({ token: TOKEN, action: 'list', app: 'another' }).capabilities).toBeUndefined();
+    expect(get({ token: TOKEN, action: 'list', kind: 'translate' }).capabilities).toBeUndefined();
+    expect(get({ action: 'list' }).capabilities).toBeUndefined();
+    props.SLACK_DUET_REPLY_USER_ID = '';
+    expect(get({ token: TOKEN, action: 'list' }).capabilities).toBeUndefined();
+    expect(askDuet().ok).toBe(false);
+    props.SLACK_DUET_REPLY_USER_ID = 'UDUET';
+    props.SLACK_DUET_CHANNEL_ID = props.SLACK_MUSE_CHANNEL_ID;
+    expect(askDuet().ok).toBe(false);
+    expect(routeCalls).toHaveLength(0);
+  });
+
+  it('refuses translation, other apps, reserved prefixes and a mismatched destination', () => {
+    expect(askDuet({ kind: 'translate' }).ok).toBe(false);
+    expect(askDuet({ app: 'another' }).ok).toBe(false);
+    expect(askDuet({ prompt: '【Duet】not an answer' }).ok).toBe(false);
+    destination.is_private = false;
+    expect(askDuet().ok).toBe(false);
+    destination.is_private = true;
+    destination.name = 'different-channel';
+    expect(askDuet().ok).toBe(false);
+    expect(routeCalls.every(({ url }) => url.endsWith('/conversations.info'))).toBe(true);
+    expect(slackPosts).toHaveLength(0);
+    expect(mailPosts).toHaveLength(0);
+  });
+
+  it('routes asks and answers to Duet only and preserves engine in list and detail', () => {
+    const first = askDuet({ kind: 'chat' });
+    expect(first).toMatchObject({ ok: true, engine: 'duet', status: 'pending' });
+    expect(get({ token: TOKEN, action: 'list' }).requests[0].engine).toBe('duet');
+    expect(get({ token: TOKEN, action: 'result', id: first.id, collect: '0' }).engine).toBe('duet');
+    expect(post({ token: TOKEN, action: 'answer', id: first.id, text: 'more', engine: 'duet' })).toMatchObject({ ok: true, engine: 'duet', round: 2 });
+    expect(slackPosts.map((message) => message.channel)).toEqual(['GDUET', 'GDUET']);
+    expect(slackPosts[1].thread_ts).toBe(slackPosts[0].ts);
+    expect(get({ token: TOKEN, action: 'result', id: first.id, app: 'another' }).ok).toBe(false);
+    expect(mailPosts).toHaveLength(0);
+    const muse = post({ token: TOKEN, action: 'ask', engine: 'muse-slack', prompt: 'muse' });
+    expect(muse.ok).toBe(true);
+    expect(post({ token: TOKEN, action: 'answer', id: muse.id, text: 'more', engine: 'duet' }).ok).toBe(false);
+    expect(slackPosts).toHaveLength(3);
+  });
+
+  it('accepts only marked replies by the configured sender in the exact thread and channel', () => {
+    props.SLACK_DUET_REPLY_USER_ID = 'UOWNER';
+    const first = askDuet();
+    const threadTs = slackPosts[0].ts;
+    threadMessages[0].text = '【Duet】outgoing root';
+    const append = (offset, extra) => threadMessages.push({
+      ts: `1700000010.00000${offset}`, thread_ts: threadTs, user: 'UOWNER',
+      text: '【Duet】 verified reply', ...extra,
+    });
+    append(1, { user: 'UOTHER' });
+    append(2, { thread_ts: '1700000000.000001' });
+    append(3, { channel: 'GOTHER' });
+    append(4, { text: 'unmarked' });
+    append(5, {});
+    responseChannel = 'GOTHER';
+    expect(Code.collectSlackReplies({ id: first.id, engine: 'duet' }, new Set())).toBe(false);
+    responseChannel = undefined;
+    const result = get({ token: TOKEN, action: 'result', id: first.id });
+    expect(result.messages.filter((message) => message.direction === 'in').map((message) => message.text)).toEqual(['verified reply']);
+  });
+});

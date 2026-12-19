@@ -1,5 +1,6 @@
 import {
   DEFAULT_APP,
+  DUET_ENGINE,
   MUSE_SLACK_ENGINE,
   TRANSLATE_MARKER,
   appOf,
@@ -243,7 +244,8 @@ const INSTINCT_MAX_PROMPT_LENGTH = 20000;
 // The Slack engines: instinct (the agent's DM) and muse-slack
 // (Muse over the owner's private request channel). Both post
 // through Slack's official MCP server and collect thread replies.
-const SLACK_ENGINES = ['instinct', MUSE_SLACK_ENGINE];
+const SLACK_ENGINES = ['instinct', MUSE_SLACK_ENGINE, DUET_ENGINE];
+const DUET_REPLY_PREFIX = '【Duet】';
 // Muse's replies in the request channel are posted under the
 // owner's own Slack account, so the user id cannot tell them from
 // the owner's own posts; this marker at the start of the reply
@@ -1493,7 +1495,42 @@ function slackToken() {
 
 // Where a Slack engine posts: instinct to the agent's DM,
 // muse-slack to the owner's private Muse request channel.
+function duetSettings() {
+  const channel = String(getProp('SLACK_DUET_CHANNEL_ID') || '').trim();
+  const user = String(getProp('SLACK_DUET_REPLY_USER_ID') || '').trim();
+  const otherChannels = ['SLACK_MUSE_CHANNEL_ID', 'SLACK_INSTINCT_CHANNEL_ID']
+    .map((property) => String(getProp(property) || '').trim());
+  if (!/^[CG][A-Z0-9]+$/.test(channel) || !/^[UW][A-Z0-9]+$/.test(user)
+    || otherChannels.includes(channel) || !String(getProp('SLACK_USER_TOKEN') || '').trim()) return null;
+  return { channel, user };
+}
+
+function requireDuetSettings() {
+  const config = duetSettings();
+  if (!config) throw new Error('Duet is not configured');
+  return config;
+}
+
+function requireDuetChat(kind, app) {
+  if (targetConversationApp(app) !== DEFAULT_APP) throw new Error('Duet is only available in /ai');
+  if (kind != null && kind !== '' && kind !== 'chat') throw new Error('Duet supports chats only');
+}
+
+function validateDuetDestination(channel) {
+  let conversation;
+  try {
+    conversation = slackCall('conversations.info', { channel }).channel;
+  } catch {
+    throw new Error('Duet destination could not be verified');
+  }
+  if (!conversation || conversation.id !== channel || conversation.name !== DUET_ENGINE
+    || conversation.is_private !== true || conversation.is_archived === true) {
+    throw new Error('Duet destination could not be verified');
+  }
+}
+
 function slackChannelFor(engine) {
+  if (engine === DUET_ENGINE) return requireDuetSettings().channel;
   const prop = engine === MUSE_SLACK_ENGINE
     ? 'SLACK_MUSE_CHANNEL_ID' : 'SLACK_INSTINCT_CHANNEL_ID';
   const channel = getProp(prop);
@@ -1599,6 +1636,12 @@ function slackMcpMessageTs(result) {
 
 function postToSlack(engine, text, threadTs) {
   const { token, channel } = slackConfig(engine);
+  if (engine === DUET_ENGINE) {
+    // The reply marker is reserved so our outgoing posts cannot look like
+    // Duet replies even before their Slack timestamps are stored.
+    if (text.startsWith(DUET_REPLY_PREFIX)) throw new Error('Duet reply marker is reserved');
+    validateDuetDestination(channel);
+  }
   const args = { channel_id: channel, message: text };
   if (threadTs) args.thread_ts = threadTs;
   let parsed;
@@ -1629,10 +1672,12 @@ function postToSlack(engine, text, threadTs) {
     const detail = parsed && parsed.error && typeof parsed.error.message === 'string'
       ? parsed.error.message
       : '';
-    throw new Error('Slack MCP request failed' + (detail ? ': ' + detail : ''));
+    throw new Error('Slack MCP request failed' + (detail && engine !== DUET_ENGINE ? ': ' + detail : ''));
   }
   const ts = slackMcpMessageTs(parsed.result);
-  if (!ts) throw new Error('Slack MCP request failed: no ts');
+  if (!ts || (engine === DUET_ENGINE && !/^\d+\.\d{6}$/.test(ts))) {
+    throw new Error('Slack MCP request failed: no ts');
+  }
   return ts;
 }
 
@@ -1697,8 +1742,13 @@ function replyRoundFor(request, replyTs, messageRows) {
 // owner's own account, so only the marker prefix counts (the
 // owner's own follow-ups typed in Slack have no marker and are
 // never mistaken for replies); the marker is stripped.
-function slackReplyText(engine, m, ownerId) {
+function slackReplyText(engine, m, ownerId, duetUser) {
   const text = String((m && m.text) || '');
+  if (engine === DUET_ENGINE) {
+    if (!duetUser || !m || m.user !== duetUser || !text.startsWith(DUET_REPLY_PREFIX)) return null;
+    const reply = text.slice(DUET_REPLY_PREFIX.length).replace(/^[ \t]+/, '');
+    return reply.trim() ? reply : null;
+  }
   if (engine === MUSE_SLACK_ENGINE) {
     if (!text.startsWith(MUSE_SLACK_REPLY_PREFIX)) return null;
     return text.slice(MUSE_SLACK_REPLY_PREFIX.length).replace(/^[ \t]+/, '');
@@ -1713,7 +1763,13 @@ function collectSlackReplies(request, seen, messageRows) {
   const engine = engineOf(request);
   const outTs = slackOutTs(request.id, messageRows);
   if (outTs.length === 0) return false;
-  const channel = slackChannelFor(engine);
+  const duet = engine === DUET_ENGINE ? requireDuetSettings() : null;
+  const channel = duet ? duet.channel : slackChannelFor(engine);
+  if (duet) {
+    if (!/^\d+\.\d{6}$/.test(outTs[0]) || kindOf(request) !== 'chat'
+      || appOf(request) !== DEFAULT_APP) return false;
+    validateDuetDestination(channel);
+  }
   // Fail closed: without a verified owner id we cannot tell the
   // owner's own posts from real replies, so collect nothing this
   // pass. The error marks the request and the next pass retries, so
@@ -1721,7 +1777,7 @@ function collectSlackReplies(request, seen, messageRows) {
   // them or re-ingesting the owner's own messages.
   let ownerId;
   try {
-    ownerId = slackOwnerUserId();
+    if (!duet) ownerId = slackOwnerUserId();
   } catch (err) {
     throw new Error('Slack owner identity check failed: ' + ((err && err.message) || err));
   }
@@ -1731,6 +1787,9 @@ function collectSlackReplies(request, seen, messageRows) {
       channel, ts: outTs[0], limit: '100',
     });
   } catch (err) {
+    // Duet only accepts exact stored thread timestamps. Never search
+    // channel history for another possible match.
+    if (duet) throw new Error('Duet thread could not be read');
     if (!String(err && err.message).includes('thread_not_found')) throw err;
     const rootTs = recoverInstinctRootTs(request, outTs[0]);
     if (!rootTs) throw err;
@@ -1739,6 +1798,7 @@ function collectSlackReplies(request, seen, messageRows) {
       channel, ts: rootTs, limit: '100',
     });
   }
+  if (duet && (result.channel != null && result.channel !== channel)) return false;
   // The backfill lookup reuses the caller's shared sheet snapshot
   // when there is one, so collecting many requests in one pass does
   // not re-read the messages sheet once per request.
@@ -1754,7 +1814,12 @@ function collectSlackReplies(request, seen, messageRows) {
     // A message the owner wrote himself — typed in Slack directly, or
     // posted from /ai a moment before its sheet row landed — is not
     // an incoming reply (slackReplyText decides per engine).
-    const text = slackReplyText(engine, m, ownerId);
+    if (duet && (m.thread_ts !== outTs[0]
+      || (m.channel != null && m.channel !== channel)
+      || (m.channel_id != null && m.channel_id !== channel)
+      || !/^\d+\.\d{6}$/.test(m.ts)
+      || Number(m.ts) <= Number(outTs[0]))) return;
+    const text = slackReplyText(engine, m, ownerId, duet && duet.user);
     if (text === null) return;
     const files = Array.isArray(m.files) ? m.files : [];
     if (seen.has(m.ts)) {
@@ -1805,7 +1870,7 @@ function collectInstinctReplies(request, seen, messageRows) {
 // caller can answer from that snapshot instead of re-reading both
 // sheets; null when it did not run (lock busy, not instinct, or a
 // failure), in which case the caller reads stored state itself.
-function collectSlackOnRead(id) {
+function collectSlackOnRead(id, app) {
   // 直近で収集済みなら今回は保存済みの状態をそのまま返す
   // (呼び出し側は null を受けるとシートの内容で応答する)。
   // キャッシュが読めない環境では従来どおり毎回収集を試みる。
@@ -1820,6 +1885,7 @@ function collectSlackOnRead(id) {
   try {
     const { sheet, request } = findRequest(id);
     if (!request || !isSlackEngine(engineOf(request))) return null;
+    if (engineOf(request) === DUET_ENGINE && targetConversationApp(app) !== DEFAULT_APP) return null;
     const messageRows = loadMessageRows();
     const seen = collectedMsgIds(id, messageRows);
     noteInstinctCollected(id, new Date());
@@ -1875,6 +1941,7 @@ function notifyClaudeSlackByMail(id, isNew) {
 }
 
 function doSlackAsk(engine, text, kind, attachments) {
+  if (engine === DUET_ENGINE) requireDuetChat(kind);
   const sent = textWithAttachmentLinks(text, attachments);
   if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('prompt is too long');
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
@@ -1898,6 +1965,10 @@ function doSlackAnswer(sheet, request, body, attachments) {
   const sent = textWithAttachmentLinks(body, attachments);
   if (sent.length > INSTINCT_MAX_PROMPT_LENGTH) throw new Error('text is too long');
   const outTs = slackOutTs(request.id);
+  if (engine === DUET_ENGINE) {
+    requireDuetChat(request.kind, appOf(request));
+    if (!outTs.length || !/^\d+\.\d{6}$/.test(outTs[0])) throw new Error('Duet thread is unavailable');
+  }
   const ts = postToSlack(engine, sent, outTs.length ? outTs[0] : '');
   const now = new Date();
   const round = Number(request.round || 1) + 1;
@@ -1912,7 +1983,11 @@ function doInstinctAnswer(sheet, request, body, attachments) {
   return doSlackAnswer(sheet, request, body, attachments);
 }
 
-function doAsk(prompt, engine, model, kind, attachmentList) {
+function doAsk(prompt, engine, model, kind, attachmentList, app) {
+  if (engine === DUET_ENGINE) {
+    requireDuetChat(kind, app);
+    requireDuetSettings();
+  }
   const text = String(prompt || '').trim();
   if (!text) throw new Error('prompt is empty');
   if (engine === 'groq') {
@@ -2048,11 +2123,21 @@ function doGroqAnswer(sheet, request, body, model) {
   return { ok: true, id: request.id, status: 'replied', round, engine: 'groq' };
 }
 
-function doAnswer(id, text, model, attachmentList) {
+function doAnswer(id, text, model, attachmentList, context = {}) {
   const body = String(text || '').trim();
   if (!body) throw new Error('text is empty');
   const { sheet, request } = findRequest(id);
   if (!request) throw new Error('request not found');
+  const engine = engineOf(request);
+  if (context.engine === DUET_ENGINE && engine !== DUET_ENGINE) {
+    throw new Error('Duet conversation not found');
+  }
+  if (engine === DUET_ENGINE) {
+    if (context.engine && context.engine !== DUET_ENGINE) throw new Error('Duet conversation not found');
+    requireDuetChat(context.kind, context.app);
+    requireDuetChat(request.kind, appOf(request));
+    requireDuetSettings();
+  }
   if (engineOf(request) === 'groq') {
     if (attachmentList && attachmentList.length) throw new Error('attachments are not supported for groq');
     return doGroqAnswer(sheet, request, body, model);
@@ -2086,7 +2171,7 @@ function doAnswer(id, text, model, attachmentList) {
 // app then reads again without it to pick up fresh replies.
 function doResult(id, app, collect) {
   const collected = (collect !== false && String(collect) !== '0' && String(collect) !== 'false')
-    ? collectSlackOnRead(id)
+    ? collectSlackOnRead(id, app)
     : null;
   const request = collected ? collected.request : findRequest(id).request;
   if (!request) throw new Error('request not found');
@@ -2104,7 +2189,10 @@ function doResult(id, app, collect) {
 function doList(app, kind) {
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   const messages = loadMessageRows();
-  return { ok: true, requests: projectConversationList(readRows(sheet), messages, app, kind) };
+  const requests = projectConversationList(readRows(sheet), messages, app, kind);
+  const duet = targetConversationApp(app) === DEFAULT_APP
+    && (kind == null || kind === '' || kind === 'chat') && duetSettings();
+  return { ok: true, requests, ...(duet ? { capabilities: { duet: true } } : {}) };
 }
 
 function doSearch(q, app, kind) {
@@ -2527,11 +2615,11 @@ export function doPost(e) {
         return jsonOut(doGroqKey());
       }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
-      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind, body.attachments));
+      if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind, body.attachments, body.app));
       if (body.action === 'upload') return jsonOut(doUpload(body.name, body.contentType, body.dataBase64));
       if (body.action === 'upload_chunk') return jsonOut(doUploadChunk(body));
       if (body.action === 'register') return jsonOut(doRegister(body));
-      if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model, body.attachments));
+      if (body.action === 'answer') return jsonOut(doAnswer(body.id, body.text, body.model, body.attachments, body));
       if (body.action === 'rename') return jsonOut(doRename(body.id, body.title));
       if (body.action === 'mark_read') return jsonOut(doMarkRead(body.id));
       if (body.action === 'delete') return jsonOut(doDeleteRequest(body.id));
