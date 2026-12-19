@@ -1948,7 +1948,12 @@ function notifyDuet() {
   try {
     const url = String(getProp('DUET_NOTIFY_URL') || '').trim();
     if (!/^https:\/\//.test(url)) return;
-    UrlFetchApp.fetch(url, { method: 'get', muteHttpExceptions: true });
+    const token = String(getProp('DUET_NOTIFY_TOKEN') || '').trim();
+    UrlFetchApp.fetch(url, {
+      method: 'get',
+      muteHttpExceptions: true,
+      headers: token ? { 'X-Api-Token': token } : {},
+    });
   } catch (err) {
     console.error('notifyDuet failed: ' + errorMessage(err));
   }
