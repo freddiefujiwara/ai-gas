@@ -139,6 +139,23 @@ describe('group chat', () => {
     expect([count('CMUSE'), count('DINSTINCT'), count('CDUET')]).toEqual([0, 0, 2]);
   });
 
+  it('deletes a group by tombstone: list, read and send no longer see it', () => {
+    expect(create().ok).toBe(true);
+    expect(send('メモ').ok).toBe(true);
+    expect(api({ action: 'group_delete', groupId: roomId })).toEqual({ ok: true, deleted: roomId });
+    expect(api({ action: 'group_list' }).groups).toEqual([]);
+    expect(read().ok).toBe(false);
+    expect(send('after delete', { clientMessageId: 'message-uuid-0002' }).ok).toBe(false);
+    // Deleting again or an unknown group is a clear error, not a silent ok.
+    expect(api({ action: 'group_delete', groupId: roomId }).ok).toBe(false);
+    expect(api({ action: 'group_delete', groupId: 'group-uuid-9999' }).ok).toBe(false);
+    expect(api({ action: 'group_delete', groupId: 'bad id!' }).ok).toBe(false);
+    // The Slack thread itself is left in place.
+    expect(count('CGROUP')).toBe(2);
+    // A deleted ID cannot be reused for a new group.
+    expect(create().ok).toBe(false);
+  });
+
   it('paginates Slack and does not treat a plain reply as confirmed final', () => {
     expect(create().ok).toBe(true);
     expect(send('@Instinct question').ok).toBe(true);

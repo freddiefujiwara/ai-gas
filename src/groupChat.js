@@ -103,7 +103,7 @@ export function createGroupChat(deps) {
 
   function roomFor(id, channel) {
     const room = load('root', groupId(id));
-    if (!room || room.channel !== channel) throw new Error('group not found');
+    if (!room || room.channel !== channel || room.deleted) throw new Error('group not found');
     return room;
   }
 
@@ -167,7 +167,7 @@ export function createGroupChat(deps) {
     const title = typeof args.title === 'string' ? args.title.trim() : '';
     if (!title || title.length > 100 || /[\r\n]/.test(title)) throw new Error('invalid group title');
     const previous = load('root', id);
-    if (previous && (previous.title !== title || previous.channel !== settings.channel)) {
+    if (previous && (previous.deleted || previous.title !== title || previous.channel !== settings.channel)) {
       throw new Error('group ID has already been used');
     }
     const room = previous || { kind: 'root', id, title, channel: settings.channel, updatedAt: now() };
@@ -393,12 +393,21 @@ export function createGroupChat(deps) {
     verify(settings);
     if (action === 'group_list') {
       for (const [recipient, route] of Object.entries(settings.routes)) verifyRoute(recipient, route);
-      const groups = load('roots').filter((row) => row.channel === settings.channel && row.ts)
+      const groups = load('roots').filter((row) => row.channel === settings.channel && row.ts && !row.deleted)
         .map(groupPublicRoom).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
       return { ok: true, groups, capabilities: { groupChat: true } };
     }
     if (action === 'group_create') return create(args, settings);
     const room = roomFor(args.groupId, settings.channel);
+    if (action === 'group_delete') {
+      // Tombstone only: the Slack thread stays in the private channel,
+      // but the group disappears from /ai and can no longer be read or
+      // sent to. Records are kept so attachment references stay known.
+      room.deleted = true;
+      room.deletedAt = now();
+      save(room);
+      return { ok: true, deleted: room.id };
+    }
     if (action === 'group_read') return read(room, settings, args);
     if (action === 'group_send') return send(room, args, settings);
     throw new Error('unknown group action');
