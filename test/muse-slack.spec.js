@@ -445,3 +445,132 @@ describe('Duet chat routing', () => {
     expect(result.messages.filter((message) => message.direction === 'in').map((message) => message.text)).toEqual(['verified reply']);
   });
 });
+
+//
+// Both routes use the Slack collector, but differ in how they verify their
+// destination and replies. Exercise each through the public GAS entry points.
+describe.each([
+  { engine: 'muse-slack', channel: 'DUMMYCHANNEL', user: 'UOWNER', marker: '【Muse】' },
+  { engine: 'duet', channel: 'GDUET', user: 'UDUET', marker: '【Duet】' },
+])('$engine collection over repeated Slack reads', ({ engine, channel, user, marker }) => {
+  let replyReads;
+  let replyFailure;
+  let logError;
+
+  beforeEach(() => {
+    // Keep the mock Slack times within the collector's retention window.
+    vi.setSystemTime(new Date(1700000030 * 1000));
+    props.SLACK_DUET_CHANNEL_ID = 'GDUET';
+    props.SLACK_DUET_REPLY_USER_ID = 'UDUET';
+    replyReads = [];
+    replyFailure = null;
+    logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const previous = global.UrlFetchApp.fetch.getMockImplementation();
+    global.UrlFetchApp.fetch.mockImplementation((url, options) => {
+      const json = (body, status = 200) => ({
+        getResponseCode: () => status,
+        getContentText: () => JSON.stringify(body),
+      });
+      if (url === 'https://slack.com/api/conversations.info') {
+        return json({
+          ok: true, channel: { id: 'GDUET', name: 'duet', is_private: true },
+        });
+      }
+      if (url === 'https://slack.com/api/conversations.replies') {
+        replyReads.push({ channel: options.payload.channel, ts: options.payload.ts });
+        if (replyFailure) return json({ ok: false, error: 'temporarily_unavailable' }, replyFailure);
+      }
+      return previous(url, options);
+    });
+  });
+
+  afterEach(() => logError.mockRestore());
+
+  const ask = () => {
+    const result = post({ token: TOKEN, action: 'ask', engine, prompt: 'question' });
+    expect(result).toMatchObject({ ok: true, engine, status: 'pending', round: 1 });
+    return result.id;
+  };
+
+  const detail = (id, collect = '0') => get({ token: TOKEN, action: 'result', id, collect });
+  const incoming = (result) => result.messages.filter(({ direction }) => direction === 'in');
+  const reply = (ts, text) => ({
+    ts, thread_ts: slackPosts[0].ts, channel, user, text: marker + ' ' + text,
+  });
+
+  it('collects an acknowledgment and later answers without duplicating Slack replays', () => {
+    const id = ask();
+    const ack = reply('1700000001.000002', 'checking');
+    const firstAnswer = reply('1700000001.000003', 'done');
+    threadMessages.push(ack);
+    Code.collectReplies();
+    expect(detail(id).status).toBe('replied');
+    expect(incoming(detail(id)).map(({ text }) => text)).toEqual(['checking']);
+
+    threadMessages.push(firstAnswer, { ...firstAnswer });
+    Code.collectReplies();
+    expect(incoming(detail(id)).map(({ text, round }) => [text, round])).toEqual([
+      ['checking', 1], ['done', 1],
+    ]);
+
+    expect(post({ token: TOKEN, action: 'answer', engine, id, text: 'follow-up' }))
+      .toMatchObject({ ok: true, status: 'pending', round: 2 });
+    // A new reply may repeat the previous text; deduplication is by Slack ID.
+    threadMessages.push(reply('1700000002.000002', 'done'));
+    Code.collectReplies();
+    Code.collectReplies();
+    expect(detail(id).status).toBe('replied');
+    expect(incoming(detail(id)).map(({ text, round }) => [text, round])).toEqual([
+      ['checking', 1], ['done', 1], ['done', 2],
+    ]);
+    expect(replyReads).toEqual(Array(4).fill({ channel, ts: slackPosts[0].ts }));
+  });
+
+  it('preserves stored state during a provider outage and recovers on a later read', () => {
+    const id = ask();
+    threadMessages.push(reply('1700000010.000001', 'recovered'));
+    replyFailure = 503;
+    Code.collectReplies();
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining('collectReplies failed'));
+    const during = detail(id, '1');
+    expect(during).toMatchObject({ ok: true, status: 'pending', engine });
+    expect(during.messages.map(({ direction, text }) => [direction, text])).toEqual([
+      ['out', 'question'],
+    ]);
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining('collectSlackOnRead failed'));
+
+    replyFailure = null;
+    const recovered = detail(id, '1');
+    expect(recovered.status).toBe('replied');
+    expect(incoming(recovered).map(({ text }) => text)).toEqual(['recovered']);
+    expect(detail(id)).toEqual(recovered);
+    Code.collectReplies();
+    expect(incoming(detail(id))).toHaveLength(1);
+    expect(replyReads).toEqual(Array(4).fill({ channel, ts: slackPosts[0].ts }));
+    expect(slackPosts).toHaveLength(1);
+  });
+
+  it('backfills a reply attachment after a transient download failure, once only', () => {
+    const id = ask();
+    const imageUrl = 'https://files.slack.com/files-pri/DUMMY/shot.png';
+    threadMessages.push({
+      ...reply('1700000010.000001', 'see image'),
+      subtype: 'file_share',
+      files: [{ name: 'shot.png', mimetype: 'image/png', size: 3, url_private: imageUrl }],
+    });
+    slackFileResponse = { getResponseCode: () => 503 };
+    Code.collectReplies();
+    expect(incoming(detail(id))).toMatchObject([{ text: 'see image', attachments: [] }]);
+    expect(driveFiles).toHaveLength(0);
+
+    slackFileResponse = null;
+    Code.collectReplies();
+    Code.collectReplies();
+    expect(incoming(detail(id))).toMatchObject([{
+      text: 'see image',
+      attachments: [{ name: 'shot.png', fileId: 'drive-1' }],
+    }]);
+    expect(slackFileFetches.map(({ url }) => url)).toEqual([imageUrl, imageUrl]);
+    expect(driveFiles).toHaveLength(1);
+  });
+});
