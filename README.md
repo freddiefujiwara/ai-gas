@@ -34,6 +34,10 @@ verified independently:
   from the configured sender in the stored thread. Duet is excluded from
   the legacy Muse RSS feed.
 
+- `DUET_NOTIFY_URL` (optional): HTTPS URL fetched (best effort) after a
+  Duet ask/answer is posted to Slack, to wake the Duet checker. The
+  request text is never included.
+
 Start via `action: "ask", engine: "duet", kind: "chat"`; for follow-ups
 use the stored ID with `action: "answer", engine: "duet"`. With missing
 configuration or an unexpected destination, the API never routes to

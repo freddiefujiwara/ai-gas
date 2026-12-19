@@ -424,6 +424,15 @@ describe('Duet chat routing', () => {
     expect(slackPosts).toHaveLength(3);
   });
 
+  it('fetches the Duet notify URL on ask and answer, and tolerates its failure', () => {
+    props.DUET_NOTIFY_URL = 'https://notify.example.test/duet/async';
+    const first = askDuet();
+    expect(first.ok).toBe(true);
+    expect(routeCalls.filter(({ url }) => url === props.DUET_NOTIFY_URL)).toHaveLength(1);
+    expect(post({ token: TOKEN, action: 'answer', id: first.id, text: 'more', engine: 'duet' }).ok).toBe(true);
+    expect(routeCalls.filter(({ url }) => url === props.DUET_NOTIFY_URL)).toHaveLength(2);
+  });
+
   it('accepts only marked replies by the configured sender in the exact thread and channel', () => {
     props.SLACK_DUET_REPLY_USER_ID = 'UOWNER';
     const first = askDuet();
