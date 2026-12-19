@@ -262,8 +262,55 @@ function threadUrl(id) {
 // created date — so the feed names match the screen. Each item
 // links to that conversation's own /ai/<id> URL so the reader can
 // jump straight to the thread.
-// Groq and Duet stay out of the legacy replies feed.
-function projectConversationRss(requestRows, rows, now) {
+const GROUP_SENDER_LABELS = { muse: 'Muse', instinct: 'Instinct', duet: 'Duet' };
+
+// Group replies ride in the same feed. Their bodies live in Slack,
+// so the caller supplies the relayed texts by Slack ts; a missing
+// text still yields an item (sender + group title) so the reply is
+// not lost from the feed. Receipt-only relays stay out, deleted
+// groups stay out, and the guid is the stable relay record id.
+function projectGroupRss(records, textsByTs) {
+  const roots = new Map(records
+    .filter((r) => r.kind === 'root' && r.ts && !r.deleted)
+    .map((r) => [r.id, r]));
+  const seen = new Set();
+  return records
+    .filter((r) => r.kind === 'reply' && r.ts && r.state !== 'receipt' && roots.has(r.groupId)
+      && GROUP_SENDER_LABELS[r.recipient])
+    .sort((a, b) => String(b.ts).localeCompare(String(a.ts))
+      || String(b.createdAt).localeCompare(String(a.createdAt)))
+    .filter((r) => {
+      const guid = 'group:' + r.id;
+      if (seen.has(guid)) return false;
+      seen.add(guid);
+      return true;
+    })
+    .slice(0, RSS_LIMIT)
+    .map((r) => {
+      const label = GROUP_SENDER_LABELS[r.recipient];
+      const root = roots.get(r.groupId);
+      const raw = String((textsByTs && textsByTs.get(r.ts)) || '');
+      const markerAt = raw.lastIndexOf('\n\n[/ai-group:reply:');
+      const body = (markerAt >= 0 ? raw.slice(0, markerAt) : raw)
+        .replace(/^【(?:Muse|Instinct|Duet)】/, '')
+        .replace(/&(amp|lt|gt);/g, (_, code) => ({ amp: '&', lt: '<', gt: '>' }[code]))
+        .trim();
+      const text = body || '【' + label + '】からの返信';
+      const at = new Date(Number(r.ts) * 1000);
+      return {
+        title: '返信: 【' + label + '】' + String(root.title || 'グループ').slice(0, 50),
+        link: FRONT_URL + r.groupId + '/group',
+        guid: 'group:' + r.id,
+        pubDate: Number.isNaN(at.getTime()) ? new Date(r.createdAt) : at,
+        description: text.length > RSS_DESCRIPTION_LENGTH
+          ? text.slice(0, RSS_DESCRIPTION_LENGTH) + '…' : text,
+      };
+    });
+}
+
+// Groq and Duet stay out of the legacy replies feed; group replies
+// (including a Duet reply inside a group) are merged in.
+function projectConversationRss(requestRows, rows, now, groupItems = []) {
   const requestsById = new Map(requestRows.map((r) => [r.id, r]));
   const excludedIds = new Set(requestRows.filter((r) => {
     const engine = engineOf(r);
@@ -285,7 +332,7 @@ function projectConversationRss(requestRows, rows, now) {
   };
   const firstOutById = new Map();
   rows.forEach((m) => rememberFirstOutgoing(firstOutById, m));
-  return rows
+  const items = rows
     .filter((m) => m.direction === 'in' && requestsById.has(m.id) && !excludedIds.has(m.id) && (!instinctReadAt.has(m.id) || isUnreadInstinct(m)))
     .map((m) => {
       const at = m.at instanceof Date ? m.at : new Date(m.at);
@@ -303,6 +350,13 @@ function projectConversationRss(requestRows, rows, now) {
         pubDate: at,
         description: text.length > RSS_DESCRIPTION_LENGTH ? text.slice(0, RSS_DESCRIPTION_LENGTH) + '…' : text,
       };
+    });
+  const seenGuids = new Set();
+  return [...items, ...groupItems]
+    .filter((item) => {
+      if (seenGuids.has(item.guid)) return false;
+      seenGuids.add(item.guid);
+      return true;
     })
     .sort((a, b) => b.pubDate.getTime() - a.pubDate.getTime())
     .slice(0, RSS_LIMIT);
@@ -325,6 +379,7 @@ export {
   projectConversationDetail,
   projectConversationList,
   projectConversationRss,
+  projectGroupRss,
   projectConversationSearch,
   rfc822,
   targetConversationApp,
