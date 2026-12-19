@@ -165,3 +165,56 @@ gmail-gas's internal bridge API: set the gmail-gas web app URL in
 Properties, and keep `BRIDGE_MODE=live` on the gmail-gas side.
 Without that configuration the mail actions fail closed. Do not put
 secrets in source, URLs, or logs.
+
+## /ai group chat (disabled until configured)
+
+Group chat is separate from the individual routes and does not change legacy
+chat, translation, or RSS. It is available only to signed-in `/ai` web
+sessions (including sessions exchanged through an existing magic link),
+not to the generic API token. The standard chat list advertises
+`capabilities.groupChat` after confirming the dedicated channel and all three
+configured routes. Every group action revalidates the dedicated channel.
+Unconfigured, archived, shared, or mismatched destinations are rejected.
+
+Required script properties: the existing Muse, Instinct, and Duet Slack
+settings (including Duet's notify URL) plus `SLACK_GROUP_CHANNEL_ID`,
+`SLACK_GROUP_CHANNEL_NAME` (the exact name, without `#`) and
+`SLACK_GROUP_WORKSPACE_DOMAIN` (for example `example.slack.com`). Use a
+distinct owner-accessible **private, unshared** group channel. It must not
+be reused as any individual route. Creating the channel, editing script
+properties, and verifying real Slack permissions are deployment-owner steps;
+merging code does not itself configure or enable any of them.
+
+The backing conversation is one Slack thread per group. Only an authenticated
+composer send can fan out: no mention records only, a supported mention
+dispatches to that user, and `@all` sends once to each of Muse, Instinct,
+and Duet. Each message/recipient has a separate existing-route parent.
+The route gets the original request, group thread link and exact Slack IDs.
+Slack history is reference material, not a second instruction stream.
+Replies are tied to the verified source/thread, relayed once and marked
+`receipt`, `reply` (completion unknown), or `final`. The legacy Duet watcher
+should send a single final result rather than an acknowledgement-only reply.
+Uncertain writes are matched by a durable correlation marker; an absent
+match is **not** evidence to send the same external operation again.
+
+Group uploads reuse the existing Drive upload and attachment IDs. Slack stores
+the links, not additional file copies. Those existing uploads use link-access
+sharing, and any existing client transforms or media limits still apply;
+do not use that mode for files that should not be accessible to link holders.
+No new sharing grants are added by this group backend, and private native
+Slack reply attachments are not exported into Drive. The separate
+`group_chat_records` journal retains referenced attachments across orphan
+cleanup and stores routing, groups and attachment references, not message
+text. Group deletion and retirement of retained group files are not in v1;
+only independently expired/unreferenced uploads are handled by existing cleanup.
+
+Actions: `group_list` and `group_read` (GET or POST), `group_create` and
+`group_send` (POST). Creation takes `title, clientGroupId`; delivery takes
+`groupId, clientMessageId, text, attachments: [{fileId}]`. The same
+authenticated client ID must be preserved across uncertain attempts.
+Reads page oldest-first with `nextCursor` and only cursorless reads poll
+for replies. On reads, up to three recent recipient threads are checked
+per pass with a short cache throttle/rotation. v1 collects for up to 48 hours,
+and keeps a final result's thread eligible for a further 15 minutes.
+No live Slack, Drive visibility, media comprehension, or deployment
+verification is implied by the mocked test suite.

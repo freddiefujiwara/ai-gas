@@ -1,3 +1,4 @@
+import { createGroupChat } from './groupChat.js';
 import {
   DEFAULT_APP,
   DUET_ENGINE,
@@ -1253,6 +1254,13 @@ function referencedAttachmentIds() {
       if (a.fileId) ids.add(a.fileId);
     });
   });
+  // Group associations are retained even while the capability is configured
+  // off, or while a Slack write has an uncertain outcome.
+  groupRecordRows().forEach((record) => {
+    if (record.kind === 'msg') (record.attachments || []).forEach((a) => {
+      if (a.fileId) ids.add(a.fileId);
+    });
+  });
   return ids;
 }
 
@@ -2207,13 +2215,17 @@ function doResult(id, app, collect) {
 }
 
 // The read model sees snapshots only; the handlers own Sheets access.
-function doList(app, kind) {
+function doList(app, kind, groupSession = false) {
   const sheet = getSheet(REQUESTS_SHEET, REQUESTS_HEADERS);
   const messages = loadMessageRows();
   const requests = projectConversationList(readRows(sheet), messages, app, kind);
   const duet = targetConversationApp(app) === DEFAULT_APP
     && (kind == null || kind === '' || kind === 'chat') && duetSettings();
-  return { ok: true, requests, ...(duet ? { capabilities: { duet: true } } : {}) };
+  const capabilities = {};
+  if (duet) capabilities.duet = true;
+  if (groupSession && targetConversationApp(app) === DEFAULT_APP
+    && (kind == null || kind === '' || kind === 'chat') && groupCapability()) capabilities.groupChat = true;
+  return { ok: true, requests, ...(Object.keys(capabilities).length ? { capabilities } : {}) };
 }
 
 function doSearch(q, app, kind) {
@@ -2568,6 +2580,181 @@ function errorText_(e) {
   }
 }
 
+// ---------------------------------------------------------------- group chat
+
+const GROUP_RECORDS_SHEET = 'group_chat_records';
+const GROUP_RECORD_HEADERS = ['key', 'record_json'];
+const GROUP_ACTIONS = ['group_list', 'group_create', 'group_read', 'group_send'];
+const GROUP_SLACK_ENGINES = { muse: MUSE_SLACK_ENGINE, instinct: 'instinct', duet: DUET_ENGINE };
+
+function isGroupAction(action) {
+  return GROUP_ACTIONS.includes(action);
+}
+
+function groupConfig() {
+  const channel = String(getProp('SLACK_GROUP_CHANNEL_ID') || '').trim();
+  const name = String(getProp('SLACK_GROUP_CHANNEL_NAME') || '').trim();
+  const domain = String(getProp('SLACK_GROUP_WORKSPACE_DOMAIN') || '').trim();
+  const duet = duetSettings();
+  const muse = String(getProp('SLACK_MUSE_CHANNEL_ID') || '').trim();
+  const instinct = String(getProp('SLACK_INSTINCT_CHANNEL_ID') || '').trim();
+  const duetNotify = String(getProp('DUET_NOTIFY_URL') || '').trim();
+  if (!duet || !/^[CG][A-Z0-9]+$/.test(channel) || !/^[a-z0-9_-]{1,80}$/.test(name)
+    || !/^[a-z0-9-]+\.slack\.com$/.test(domain) || !/^[CG][A-Z0-9]+$/.test(muse)
+    || !/^D[A-Z0-9]+$/.test(instinct) || !/^https:\/\//.test(duetNotify)
+    || new Set([channel, muse, instinct, duet.channel]).size !== 4) return null;
+  return { channel, name, domain, routes: {
+    muse: { channel: muse }, instinct: { channel: instinct }, duet: { channel: duet.channel, user: duet.user },
+  } };
+}
+
+function privateGroupChannel(channel, conversation) {
+  return conversation && conversation.id === channel && conversation.is_private === true
+    && conversation.is_archived !== true && conversation.is_shared !== true
+    && conversation.is_ext_shared !== true && conversation.is_org_shared !== true
+    && conversation.is_pending_ext_shared !== true && conversation.is_member !== false;
+}
+
+function verifyGroup(settings) {
+  const target = slackCall('conversations.info', { channel: settings.channel }).channel;
+  if (!privateGroupChannel(settings.channel, target) || target.name !== settings.name) {
+    throw new Error('configured private group channel could not be verified');
+  }
+}
+
+function verifyGroupRoute(recipient, route) {
+  if (recipient === 'duet') {
+    validateDuetDestination(route.channel);
+    return { user: route.user };
+  }
+  const info = slackCall('conversations.info', { channel: route.channel }).channel;
+  if (recipient === 'muse' && privateGroupChannel(route.channel, info) && info.name === 'muse') {
+    return { user: slackOwnerUserId() };
+  }
+  if (recipient === 'instinct' && info?.id === route.channel && info.is_im === true
+    && /^[UW][A-Z0-9]+$/.test(info.user || '') && info.user !== slackOwnerUserId()) {
+    return { user: info.user };
+  }
+  throw new Error('configured group recipient could not be verified');
+}
+
+function groupCapability() {
+  const settings = groupConfig();
+  if (!settings) return false;
+  try {
+    const key = 'group-ready:' + settings.channel + ':' + settings.name + ':'
+      + Object.values(settings.routes).map((r) => r.channel).join(':');
+    let cache;
+    try { cache = CacheService.getScriptCache(); } catch { /* optional */ }
+    if (cache?.get(key) === '1') return true;
+    verifyGroup(settings);
+    Object.entries(settings.routes).forEach(([recipient, route]) => verifyGroupRoute(recipient, route));
+    try { cache?.put(key, '1', 60); } catch { /* optional */ }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function groupRecordRows() {
+  if (!getProp('SPREADSHEET_ID')) return [];
+  const sheet = getSpreadsheet().getSheetByName(GROUP_RECORDS_SHEET);
+  // Fail closed if corrupt: never treat existing attachment refs as absent.
+  return sheet ? readRows(sheet).map((row) => ({ ...JSON.parse(row.record_json), _row: row._row })) : [];
+}
+
+function newGroupHandler() {
+  let snapshot;
+  const records = () => (snapshot || (snapshot = groupRecordRows()));
+  return createGroupChat({
+    config: groupConfig,
+    verify: verifyGroup,
+    verifyRoute: verifyGroupRoute,
+    load: (kind, id) => {
+      if (kind === 'roots') return records().filter((row) => row.kind === 'root');
+      if (kind === 'groupRows') return records().filter((row) => row.groupId === id);
+      return records().find((row) => row.kind === kind && row.id === id);
+    },
+    save: (record) => {
+      const sheet = getSheet(GROUP_RECORDS_SHEET, GROUP_RECORD_HEADERS);
+      const { _row, ...payload } = record;
+      const json = JSON.stringify(payload);
+      if (_row) sheet.getRange(_row, 2).setValue(json);
+      else {
+        const rows = records();
+        sheet.appendRow([record.kind + ':' + record.id, json]);
+        record._row = sheet.getLastRow();
+        rows.push(record);
+      }
+      // Commit the intent before calling Slack, not at script exit.
+      if (typeof SpreadsheetApp.flush === 'function') SpreadsheetApp.flush();
+    },
+    now: () => new Date().toISOString(),
+    owner: slackOwnerUserId,
+    call: slackCall,
+    fingerprint: sha256Hex,
+    sendRoute: (name, text) => postToSlack(GROUP_SLACK_ENGINES[name], text, ''),
+    nudge: (name, id) => {
+      if (name === 'muse') notifyClaudeSlackByMail(id, true);
+      if (name === 'duet') notifyDuet();
+    },
+    checkLimit: () => {
+      const today = Utilities.formatDate(new Date(), TIME_ZONE, 'yyyy-MM-dd');
+      if (records().filter((r) => r.kind === 'msg' && Utilities.formatDate(
+        new Date(r.createdAt), TIME_ZONE, 'yyyy-MM-dd',
+      ) === today).length >= DAILY_ASK_LIMIT) throw new Error('daily group message limit reached');
+    },
+    resolveAttachments: (list) => {
+      const attachments = resolveOutgoingAttachments(list);
+      checkVideoCount(attachments);
+      return attachments;
+    },
+    attachmentLinks: textWithAttachmentLinks,
+    readAgentReply: (name, message, route) => {
+      if (message.user !== route.user) return null;
+      const raw = String(message.text || '');
+      const label = ({ muse: 'Muse', instinct: 'Instinct', duet: 'Duet' })[name];
+      const receiptMarker = '【' + label + '・受付】';
+      if (raw.startsWith(receiptMarker)) return { state: 'receipt', text: raw.slice(receiptMarker.length).trim() };
+      const marker = '【' + label + '】';
+      if (name !== 'instinct' && !raw.startsWith(marker)) return null;
+      const text = (raw.startsWith(marker) ? raw.slice(marker.length) : raw).trim();
+      if (!text) return null;
+      if (text.startsWith('（受付）')) return { state: 'receipt', text: text.slice(4).trim() };
+      if (text.startsWith('（本回答）')) return { state: 'final', text: text.slice(5).trim() };
+      return { state: 'reply', text };
+    },
+    shouldCollect: (id) => {
+      try {
+        const cache = CacheService.getScriptCache();
+        const key = 'group-collect:' + id;
+        if (cache.get(key)) return false;
+        cache.put(key, '1', 8);
+      } catch { /* no cache, still safe */ }
+      return true;
+    },
+    collectOffset: (id, count, batch) => {
+      try {
+        const cache = CacheService.getScriptCache();
+        const key = 'group-offset:' + id;
+        const offset = (Number(cache.get(key)) || 0) % count;
+        cache.put(key, String((offset + batch) % count), 1800);
+        return offset;
+      } catch { return 0; }
+    },
+  });
+}
+
+function doGroupAction(args) {
+  if ((args.app != null && args.app !== '' && args.app !== DEFAULT_APP)
+    || (args.kind != null && args.kind !== '' && args.kind !== 'chat')) {
+    throw new Error('group chats are only available in /ai');
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(1000)) throw new Error('group chat busy');
+  try { return newGroupHandler()(args.action, args); } finally { lock.releaseLock(); }
+}
+
 // ---------------------------------------------------------------- HTTP
 
 export function doGet(e) {
@@ -2587,7 +2774,14 @@ export function doGet(e) {
     }
     if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
     if (params.action === 'result') return jsonOut(doResult(params.id, params.app, params.collect));
-    if (params.action === 'list') return jsonOut(doList(params.app, params.kind));
+    if (isGroupAction(params.action)) {
+      if (!validateSession(params.sessionToken)) return fail(new Error('unauthorized'));
+      if (params.action !== 'group_list' && params.action !== 'group_read') return fail(new Error('POST required'));
+      return jsonOut(doGroupAction(params));
+    }
+    if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
+    if (params.action === 'list') return jsonOut(doList(params.app, params.kind,
+      Boolean(params.sessionToken) && !isAuthorized(params.token)));
     if (params.action === 'search') return jsonOut(doSearch(params.q, params.app, params.kind));
     return fail(new Error('unknown action'));
   } catch (err) {
@@ -2634,6 +2828,10 @@ export function doPost(e) {
         // the shared API token alone.
         if (!validateSession(body.sessionToken)) return fail(new Error('unauthorized'));
         return jsonOut(doGroqKey());
+      }
+      if (isGroupAction(body.action)) {
+        if (!validateSession(body.sessionToken)) return fail(new Error('unauthorized'));
+        return jsonOut(doGroupAction(body));
       }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
       if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind, body.attachments, body.app));
