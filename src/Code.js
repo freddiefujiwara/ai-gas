@@ -1940,6 +1940,20 @@ function notifyClaudeSlackByMail(id, isNew) {
   }
 }
 
+// Best-effort wake-up for Duet: the checker on the owner's home
+// server only runs when its notify URL (DUET_NOTIFY_URL property,
+// never in code) is fetched. Slack stays the source of truth and a
+// notify failure never fails the request itself.
+function notifyDuet() {
+  try {
+    const url = String(getProp('DUET_NOTIFY_URL') || '').trim();
+    if (!/^https:\/\//.test(url)) return;
+    UrlFetchApp.fetch(url, { method: 'get', muteHttpExceptions: true });
+  } catch (err) {
+    console.error('notifyDuet failed: ' + errorMessage(err));
+  }
+}
+
 function doSlackAsk(engine, text, kind, attachments) {
   if (engine === DUET_ENGINE) requireDuetChat(kind);
   const sent = textWithAttachmentLinks(text, attachments);
@@ -1953,6 +1967,7 @@ function doSlackAsk(engine, text, kind, attachments) {
   appendMessage(id, 1, 'out', text, now, ts, attachments);
   syncPollingTrigger(true);
   if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(id, true);
+  if (engine === DUET_ENGINE) notifyDuet();
   return { ok: true, id, status: 'pending', round: 1, engine };
 }
 
@@ -1976,6 +1991,7 @@ function doSlackAnswer(sheet, request, body, attachments) {
   appendMessage(request.id, round, 'out', body, now, ts, attachments);
   syncPollingTrigger(true);
   if (engine === MUSE_SLACK_ENGINE) notifyClaudeSlackByMail(request.id, false);
+  if (engine === DUET_ENGINE) notifyDuet();
   return { ok: true, id: request.id, status: 'pending', round, engine };
 }
 
