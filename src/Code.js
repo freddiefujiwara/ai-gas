@@ -1,7 +1,9 @@
 import { createGroupChat } from './groupChat.js';
 import {
   DEFAULT_APP,
+  DEFAULT_KIND,
   DUET_ENGINE,
+  LIST_LIMIT,
   MUSE_SLACK_ENGINE,
   TRANSLATE_MARKER,
   appOf,
@@ -2223,9 +2225,17 @@ function doList(app, kind, groupSession = false) {
     && (kind == null || kind === '' || kind === 'chat') && duetSettings();
   const capabilities = {};
   if (duet) capabilities.duet = true;
+  let merged = requests;
   if (groupSession && targetConversationApp(app) === DEFAULT_APP
-    && (kind == null || kind === '' || kind === 'chat') && groupCapability()) capabilities.groupChat = true;
-  return { ok: true, requests, ...(Object.keys(capabilities).length ? { capabilities } : {}) };
+    && (kind == null || kind === '' || kind === 'chat') && groupCapability()) {
+    capabilities.groupChat = true;
+    // Group conversations are one kind of request: they ride in the
+    // same list (engine 'group'), newest activity first, same cap.
+    merged = [...requests, ...groupRequestRows()]
+      .sort((a, b) => String(b.last_activity_at).localeCompare(String(a.last_activity_at)))
+      .slice(0, LIST_LIMIT);
+  }
+  return { ok: true, requests: merged, ...(Object.keys(capabilities).length ? { capabilities } : {}) };
 }
 
 function doSearch(q, app, kind) {
@@ -2259,7 +2269,14 @@ function doMarkRead(id) {
 
 function doDeleteRequest(id) {
   const { sheet, request } = findRequest(id);
-  if (!request) throw new Error('request not found');
+  if (!request) {
+    // A group conversation deletes through the same action as a
+    // normal request (tombstone; the Slack thread stays).
+    try {
+      doGroupAction({ action: 'group_delete', groupId: id });
+      return { ok: true, id };
+    } catch { throw new Error('request not found'); }
+  }
   const messagesSheet = getSheet(MESSAGES_SHEET, MESSAGES_HEADERS);
   const messageRows = readRows(messagesSheet).filter((m) => m.id === id);
   // The conversation's imported attachment files go to the Drive
@@ -2303,7 +2320,11 @@ function doDeleteAll(app, kind) {
     const doomed = requests.filter(
       (r) => appOf(r) === target && kindOf(r, firstOutgoing.get(r.id)) === wanted,
     );
-    if (doomed.length === 0) return { ok: true, kind: wanted, deleted: 0 };
+    // Group conversations sit in the same chat list, so a chat
+    // delete-all tombstones them too (Slack threads stay).
+    const doomedGroups = wanted === DEFAULT_KIND && target === DEFAULT_APP
+      ? tombstoneAllGroups() : 0;
+    if (doomed.length === 0) return { ok: true, kind: wanted, deleted: doomedGroups };
     const doomedIds = new Set(doomed.map((r) => r.id));
     const doomedMessages = messageRows.filter((m) => doomedIds.has(m.id));
     doomedMessages.forEach((m) => trashAttachmentFiles(parseAttachments(m.attachments)));
@@ -2316,7 +2337,7 @@ function doDeleteAll(app, kind) {
       .sort((a, b) => b - a)
       .forEach((row) => sheet.deleteRow(row));
     syncPollingTrigger(hasCollectableRequests());
-    return { ok: true, kind: wanted, deleted: doomed.length };
+    return { ok: true, kind: wanted, deleted: doomed.length + doomedGroups };
   } finally {
     lock.releaseLock();
   }
@@ -2743,6 +2764,42 @@ function newGroupHandler() {
       } catch { return 0; }
     },
   });
+}
+
+// Group rooms projected into the request-list shape (engine 'group').
+function groupRequestRows() {
+  const settings = groupConfig();
+  if (!settings) return [];
+  return groupRecordRows()
+    .filter((row) => row.kind === 'root' && row.channel === settings.channel && row.ts && !row.deleted)
+    .map((row) => ({
+      id: row.id,
+      title: row.title,
+      engine: 'group',
+      app: DEFAULT_APP,
+      kind: DEFAULT_KIND,
+      preview: '',
+      status: 'group',
+      round: 1,
+      created_at: row.updatedAt,
+      last_activity_at: row.updatedAt,
+    }));
+}
+
+function tombstoneAllGroups() {
+  const settings = groupConfig();
+  if (!settings) return 0;
+  const sheet = getSheet(GROUP_RECORDS_SHEET, GROUP_RECORD_HEADERS);
+  let count = 0;
+  groupRecordRows().forEach((row) => {
+    if (row.kind !== 'root' || row.channel !== settings.channel || row.deleted) return;
+    const { _row, ...payload } = row;
+    payload.deleted = true;
+    payload.deletedAt = new Date().toISOString();
+    sheet.getRange(_row, 2).setValue(JSON.stringify(payload));
+    count += 1;
+  });
+  return count;
 }
 
 function doGroupAction(args) {

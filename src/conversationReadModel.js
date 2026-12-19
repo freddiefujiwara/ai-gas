@@ -310,6 +310,8 @@ function projectConversationRss(requestRows, rows, now) {
 
 export {
   DEFAULT_APP,
+  DEFAULT_KIND,
+  LIST_LIMIT,
   DUET_ENGINE,
   MUSE_SLACK_ENGINE,
   TRANSLATE_MARKER,

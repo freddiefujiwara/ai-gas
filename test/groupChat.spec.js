@@ -168,4 +168,25 @@ describe('group chat', () => {
     expect(first.nextCursor).toBeTruthy();
     expect(read({ cursor: first.nextCursor }).messages[0].text).toBe('I have an answer');
   });
+
+  it('rides in the request list as engine group and deletes via the request delete action', () => {
+    expect(create().ok).toBe(true);
+    const list = api({ action: 'list' }, 'GET');
+    expect(list.requests).toEqual([expect.objectContaining({
+      id: roomId, title: 'テストの会話', engine: 'group', status: 'group', kind: 'chat',
+    })]);
+    // Without a web session (API token only) groups stay out of the list.
+    expect(api({ action: 'list', sessionToken: '', token: f.settings.API_TOKEN }, 'GET').requests).toEqual([]);
+    expect(api({ action: 'delete', id: roomId })).toEqual({ ok: true, id: roomId });
+    expect(api({ action: 'list' }, 'GET').requests).toEqual([]);
+    expect(api({ action: 'delete', id: roomId }).ok).toBe(false);
+  });
+
+  it('delete_all for chat tombstones groups too, translate delete_all does not', () => {
+    expect(create().ok).toBe(true);
+    expect(api({ action: 'delete_all', kind: 'translate' }).deleted).toBe(0);
+    expect(api({ action: 'list' }, 'GET').requests).toHaveLength(1);
+    expect(api({ action: 'delete_all', kind: 'chat' }).deleted).toBe(1);
+    expect(api({ action: 'list' }, 'GET').requests).toEqual([]);
+  });
 });
