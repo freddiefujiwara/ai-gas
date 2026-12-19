@@ -366,7 +366,7 @@ describe('Duet chat routing', () => {
     responseChannel = undefined;
     const previous = global.UrlFetchApp.fetch.getMockImplementation();
     global.UrlFetchApp.fetch.mockImplementation((url, options) => {
-      routeCalls.push({ url, channel: options.payload && options.payload.channel });
+      routeCalls.push({ url, channel: options.payload && options.payload.channel, headers: options.headers });
       const reply = (data) => ({ getResponseCode: () => 200, getContentText: () => JSON.stringify(data) });
       if (url.endsWith('/conversations.info')) return reply({ ok: true, channel: destination });
       if (url.endsWith('/conversations.replies') && responseChannel) {
@@ -426,9 +426,12 @@ describe('Duet chat routing', () => {
 
   it('fetches the Duet notify URL on ask and answer, and tolerates its failure', () => {
     props.DUET_NOTIFY_URL = 'https://notify.example.test/duet/async';
+    props.DUET_NOTIFY_TOKEN = 'dummy-notify-token';
     const first = askDuet();
     expect(first.ok).toBe(true);
-    expect(routeCalls.filter(({ url }) => url === props.DUET_NOTIFY_URL)).toHaveLength(1);
+    const notifyCalls = routeCalls.filter(({ url }) => url === props.DUET_NOTIFY_URL);
+    expect(notifyCalls).toHaveLength(1);
+    expect(notifyCalls[0].headers).toEqual({ 'X-Api-Token': 'dummy-notify-token' });
     expect(post({ token: TOKEN, action: 'answer', id: first.id, text: 'more', engine: 'duet' }).ok).toBe(true);
     expect(routeCalls.filter(({ url }) => url === props.DUET_NOTIFY_URL)).toHaveLength(2);
   });

@@ -36,7 +36,8 @@ verified independently:
 
 - `DUET_NOTIFY_URL` (optional): HTTPS URL fetched (best effort) after a
   Duet ask/answer is posted to Slack, to wake the Duet checker. The
-  request text is never included.
+  request text is never included. `DUET_NOTIFY_TOKEN` (optional) is sent
+  as the `X-Api-Token` header when set.
 
 Start via `action: "ask", engine: "duet", kind: "chat"`; for follow-ups
 use the stored ID with `action: "answer", engine: "duet"`. With missing
