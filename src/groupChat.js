@@ -308,7 +308,7 @@ export function createGroupChat(deps) {
           let relay = relays.get(relayId);
           if (relay?.ts) {
             groupStatus(slot, relay.state);
-            if (relay.state === 'final') slot.finalAt ||= relay.createdAt;
+            if (relay.state === 'final' && !slot.finalAt) slot.finalAt = relay.createdAt;
             continue;
           }
           const marker = groupMark('reply', relayId);
@@ -330,7 +330,7 @@ export function createGroupChat(deps) {
           if (!relay.ts) continue;
           save(relay);
           groupStatus(slot, relay.state);
-          if (relay.state === 'final') slot.finalAt ||= relay.createdAt;
+          if (relay.state === 'final' && !slot.finalAt) slot.finalAt = relay.createdAt;
           room.updatedAt = now();
           save(room);
         }
