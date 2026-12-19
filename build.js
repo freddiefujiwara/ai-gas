@@ -5,6 +5,22 @@ const path = require("path");
 // one classic script, so inline the module before the entry file.
 const INLINED_IMPORT = /^import[ \t]+\{[^}]*\}[ \t]+from[ \t]+'\.\/(conversationReadModel|groupChat)\.js';[ \t]*$/gm;
 
+// Apps Script's V8 runtime rejects logical assignment (||=, &&=, ??=)
+// even though Node accepts it, so the generated Code.gs must not contain
+// it. Failing the build here keeps CI (npm test / deploy build) from
+// shipping code that Apps Script refuses at deploy time.
+const UNSUPPORTED_SYNTAX = /\|\|=|&&=|\?\?=/;
+
+const assertAppsScriptSyntax = (compiled) => {
+  const match = compiled.match(UNSUPPORTED_SYNTAX);
+  if (match) {
+    throw new Error(
+      `Generated Code.gs contains "${match[0]}", which Apps Script does not support. ` +
+      'Rewrite it with a plain assignment and a condition.'
+    );
+  }
+};
+
 const stripExports = (source) => source
   .replace(/^export[ \t]*\{[^}]*\};?[ \t]*$/gm, "")
   .replace(/^export[ \t]+/gm, "");
@@ -30,6 +46,7 @@ const build = ({
   });
   modules.push(withoutImports);
   const compiled = modules.map(stripExports).join("\n");
+  assertAppsScriptSyntax(compiled);
   fsModule.writeFileSync(distPath, compiled);
   fsModule.copyFileSync(appsscriptPath, distManifestPath);
 };
@@ -44,4 +61,4 @@ const runIfMain = ({ main = require.main, current = module, buildFn = build } = 
 
 runIfMain();
 
-module.exports = { build, runIfMain };
+module.exports = { build, runIfMain, assertAppsScriptSyntax };
