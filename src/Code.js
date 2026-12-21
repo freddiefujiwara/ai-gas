@@ -1566,9 +1566,19 @@ function slackOwnerUserId() {
   return id;
 }
 
+// Internal classification is never serialized into HTTP responses or logs.
+const slackRateLimits = new WeakSet();
+
+function slackRequestError(message, rateLimited) {
+  const error = new Error(message);
+  if (rateLimited) slackRateLimits.add(error);
+  return error;
+}
+
 function slackCall(method, params) {
   const token = slackToken();
   let result;
+  let status;
   try {
     const response = UrlFetchApp.fetch(SLACK_API_BASE + method, {
       method: 'post',
@@ -1577,15 +1587,16 @@ function slackCall(method, params) {
       payload: params,
       muteHttpExceptions: true,
     });
-    if (response.getResponseCode() !== 200) throw new Error();
+    status = response.getResponseCode();
+    if (status !== 200) throw new Error();
     result = JSON.parse(response.getContentText());
   } catch {
     // Do not show the token or the remote response in the logs.
-    throw new Error('Slack request failed');
+    throw slackRequestError('Slack request failed', status === 429);
   }
   if (!result || result.ok !== true) {
     const code = result && typeof result.error === 'string' ? result.error : 'unknown';
-    throw new Error('Slack request failed: ' + code);
+    throw slackRequestError('Slack request failed: ' + code, code === 'ratelimited');
   }
   return result;
 }
@@ -1677,13 +1688,17 @@ function postToSlack(engine, text, threadTs) {
     parsed = parseSlackMcpBody(response.getContentText());
   } catch {
     // Do not show the token or the remote response in the logs.
-    throw new Error('Slack MCP request failed');
+    throw slackRequestError('Slack MCP request failed', status === 429);
   }
   if (status !== 200 || !parsed || parsed.error || !parsed.result || parsed.result.isError) {
     const detail = parsed && parsed.error && typeof parsed.error.message === 'string'
       ? parsed.error.message
       : '';
-    throw new Error('Slack MCP request failed' + (detail && engine !== DUET_ENGINE ? ': ' + detail : ''));
+    throw slackRequestError(
+      'Slack MCP request failed' + (detail && engine !== DUET_ENGINE ? ': ' + detail : ''),
+      status === 429 || parsed?.error?.data?.error === 'ratelimited'
+        || parsed?.result?.structuredContent?.error === 'ratelimited',
+    );
   }
   const ts = slackMcpMessageTs(parsed.result);
   if (!ts || (engine === DUET_ENGINE && !/^\d+\.\d{6}$/.test(ts))) {
@@ -2730,11 +2745,36 @@ function groupRecordRows() {
   return sheet ? readRows(sheet).map((row) => ({ ...JSON.parse(row.record_json), _row: row._row })) : [];
 }
 
-function newGroupHandler() {
+const GROUP_DIAGNOSTIC_STAGES = [
+  'lock', 'request', 'room_post', 'shared_post', 'recipient_dispatch', 'reply_collection',
+];
+const GROUP_DIAGNOSTIC_OUTCOMES = ['lock_busy', 'upstream_rate_limited', 'submission_unconfirmed'];
+
+// Log each fixed action/stage/outcome at most once per request. Never serialize
+// the request, its output, a client-supplied field, or the underlying error.
+function groupDiagnostics(action) {
+  const seen = new Set();
+  return (stage, outcome) => {
+    if (!isGroupAction(action) || !GROUP_DIAGNOSTIC_STAGES.includes(stage)
+      || !GROUP_DIAGNOSTIC_OUTCOMES.includes(outcome)) return;
+    const key = stage + ':' + outcome;
+    if (seen.has(key)) return;
+    seen.add(key);
+    try {
+      Logger.log({ message: 'ai_group_diagnostic', action, stage, outcome });
+    } catch { /* diagnostics must not affect the request */ }
+  };
+}
+
+function newGroupHandler(diagnose) {
   let snapshot;
   const records = () => (snapshot || (snapshot = groupRecordRows()));
   return createGroupChat({
     config: groupConfig,
+    reportRateLimit: (stage, error) => {
+      if (slackRateLimits.has(error)) diagnose(stage, 'upstream_rate_limited');
+    },
+    reportUnconfirmed: (stage) => diagnose(stage, 'submission_unconfirmed'),
     verify: verifyGroup,
     verifyRoute: verifyGroupRoute,
     load: (kind, id) => {
@@ -2871,9 +2911,20 @@ function doGroupAction(args) {
     || (args.kind != null && args.kind !== '' && args.kind !== 'chat')) {
     throw new Error('group chats are only available in /ai');
   }
+  const diagnose = groupDiagnostics(args.action);
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) throw new Error('group chat busy');
-  try { return newGroupHandler()(args.action, args); } finally { lock.releaseLock(); }
+  if (!lock.tryLock(1000)) {
+    diagnose('lock', 'lock_busy');
+    throw new Error('group chat busy');
+  }
+  try {
+    return newGroupHandler(diagnose)(args.action, args);
+  } catch (error) {
+    if (slackRateLimits.has(error)) diagnose('request', 'upstream_rate_limited');
+    throw error;
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // ---------------------------------------------------------------- HTTP
