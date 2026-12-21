@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import * as Code from '../src/Code.js';
-const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_ } = Code;
+const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_ } = Code;
 // UrlFetch consumption meter: daily counts in Script Properties
 // under urlfetch_count_YYYY-MM-DD (Pacific Time), read back with
 // action=urlfetch_stats. Fixtures are dummy data only.
@@ -9,6 +9,7 @@ const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, f
 let props;
 
 function installGlobals() {
+  delete global.LockService;
   props = {};
   global.PropertiesService = {
     getScriptProperties: () => ({
@@ -32,6 +33,7 @@ function installGlobals() {
       }).format(date);
     },
     DigestAlgorithm: { SHA_256: 'SHA_256' },
+    Charset: { UTF_8: 'UTF_8' },
     computeDigest: (algorithm, text) =>
       Array.from(createHash('sha256').update(String(text)).digest())
         .map((b) => (b > 127 ? b - 256 : b)),
@@ -112,25 +114,87 @@ describe('UrlFetch consumption meter', () => {
     expect(props['urlfetch_count_' + today]).toBe('50');
   });
 
-  it('flushes on the first fetch at least 10 seconds after the first pending count', () => {
+  it('interval-flushes only at 20+ pending; a stats read always flushes', () => {
     const today = urlFetchPacificDate_();
     let now = Date.now();
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
     try {
       meteredFetch_('https://example.com/a');
-      now += 9999;
+      now += 10000;
       meteredFetch_('https://example.com/b');
+      // 10 seconds elapsed but only 2 pending (< 20): no write,
+      // the counts stay in memory and keep accumulating.
       expect(props['urlfetch_count_' + today]).toBeUndefined();
-      now += 1;
-      meteredFetch_('https://example.com/c');
-      // The first two counts flushed; the third is still pending.
+      // Reading the stats flushes whatever is pending, any count.
+      expect(urlFetchStats_().counts[today]).toBe(2);
       expect(props['urlfetch_count_' + today]).toBe('2');
-      // Reading the stats flushes the rest before reporting.
-      expect(urlFetchStats_().counts[today]).toBe(3);
-      expect(props['urlfetch_count_' + today]).toBe('3');
+      // With 20 pending, the first fetch after 10 seconds flushes.
+      for (let i = 0; i < 20; i += 1) meteredFetch_('https://example.com/');
+      now += 10000;
+      meteredFetch_('https://example.com/c');
+      // The 20 flushed onto the stored 2; the last is still pending.
+      expect(props['urlfetch_count_' + today]).toBe('22');
+      expect(urlFetchStats_().counts[today]).toBe(23);
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it('exit flush drops fewer than 20 pending and writes 20 or more', () => {
+    const today = urlFetchPacificDate_();
+    for (let i = 0; i < 19; i += 1) meteredFetch_('https://example.com/');
+    flushUrlFetchCountOnExit_();
+    // Best-effort undercount: no Properties write for a small
+    // execution, and the dropped counts do not reappear later.
+    expect(props['urlfetch_count_' + today]).toBeUndefined();
+    expect(urlFetchStats_().counts[today]).toBeUndefined();
+    for (let i = 0; i < 20; i += 1) meteredFetch_('https://example.com/');
+    expect(props['urlfetch_count_' + today]).toBeUndefined();
+    flushUrlFetchCountOnExit_();
+    expect(props['urlfetch_count_' + today]).toBe('20');
+  });
+
+  it('flushes under the script lock and drops counts when the lock is busy', () => {
+    const today = urlFetchPacificDate_();
+    const releaseLock = vi.fn();
+    const tryLock = vi.fn(() => true);
+    global.LockService = {
+      getScriptLock: () => ({ tryLock, releaseLock, hasLock: () => false }),
+    };
+    meteredFetch_('https://example.com/');
+    flushUrlFetchCount_();
+    expect(tryLock).toHaveBeenCalledWith(500);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
+    expect(props['urlfetch_count_' + today]).toBe('1');
+    // Lock busy: the pending count is dropped, not written
+    // unlocked (which could overwrite a concurrent addition)
+    // and not kept for a later retry.
+    tryLock.mockReturnValue(false);
+    releaseLock.mockClear();
+    meteredFetch_('https://example.com/');
+    flushUrlFetchCount_();
+    expect(props['urlfetch_count_' + today]).toBe('1');
+    expect(releaseLock).not.toHaveBeenCalled();
+    delete global.LockService;
+    flushUrlFetchCount_();
+    expect(urlFetchStats_().counts[today]).toBe(1);
+  });
+
+  it('does not release a script lock the caller already holds', () => {
+    const today = urlFetchPacificDate_();
+    const releaseLock = vi.fn();
+    const tryLock = vi.fn(() => true);
+    global.LockService = {
+      getScriptLock: () => ({ tryLock, releaseLock, hasLock: () => true }),
+    };
+    meteredFetch_('https://example.com/');
+    flushUrlFetchCount_();
+    // Already exclusive via the caller's lock: write, but neither
+    // re-take nor release the caller's lock.
+    expect(props['urlfetch_count_' + today]).toBe('1');
+    expect(tryLock).not.toHaveBeenCalled();
+    expect(releaseLock).not.toHaveBeenCalled();
+    delete global.LockService;
   });
 
   it('uses the Pacific Time date (quota reset), in winter and summer', () => {
@@ -165,18 +229,84 @@ describe('UrlFetch consumption meter', () => {
     });
   });
 
-  it('serves urlfetch_stats via doGet/doPost to authenticated callers only', () => {
+  it('serves urlfetch_stats to the owner session / ID token only, not the API token', () => {
     props.API_TOKEN = 'dummy-api-token';
     props['urlfetch_count_2026-01-01'] = '7';
-    const got = Code.doGet({ parameter: { action: 'urlfetch_stats', token: 'dummy-api-token' } });
-    expect(JSON.parse(got.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
-    const posted = Code.doPost({
+    // The shared API token must not read the counts.
+    const apiGot = Code.doGet({ parameter: { action: 'urlfetch_stats', token: 'dummy-api-token' } });
+    expect(JSON.parse(apiGot.text).ok).toBe(false);
+    const apiPosted = Code.doPost({
       parameter: {},
       postData: { contents: JSON.stringify({ action: 'urlfetch_stats', token: 'dummy-api-token' }) },
     });
-    expect(JSON.parse(posted.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    expect(JSON.parse(apiPosted.text).ok).toBe(false);
     const denied = Code.doGet({ parameter: { action: 'urlfetch_stats' } });
     expect(JSON.parse(denied.text).ok).toBe(false);
+    // A live owner web session reads them, via doGet and doPost.
+    props.SPREADSHEET_ID = 'dummy-sheet';
+    const hash = createHash('sha256').update('dummy-session').digest('hex');
+    const rows = [
+      ['token_hash', 'issued_at', 'expires_at'],
+      [hash, new Date().toISOString(),
+        new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()],
+    ];
+    const sheet = {
+      getDataRange: () => ({ getValues: () => rows }),
+      appendRow: (row) => rows.push(row),
+    };
+    global.SpreadsheetApp = {
+      openById: () => ({ getSheetByName: () => sheet, insertSheet: () => sheet }),
+    };
+    const got = Code.doGet({
+      parameter: { action: 'urlfetch_stats', sessionToken: 'dummy-session' },
+    });
+    expect(JSON.parse(got.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    const posted = Code.doPost({
+      parameter: {},
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', sessionToken: 'dummy-session' }),
+      },
+    });
+    expect(JSON.parse(posted.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    const wrongSession = Code.doGet({
+      parameter: { action: 'urlfetch_stats', sessionToken: 'wrong-session' },
+    });
+    expect(JSON.parse(wrongSession.text).ok).toBe(false);
+    // A verifiable owner Google ID token reads them too. The
+    // tokeninfo verification is itself one metered fetch, flushed
+    // by the stats read.
+    props.ALLOWED_EMAIL = 'owner@example.com';
+    props.GOOGLE_CLIENT_ID = 'dummy-client';
+    global.UrlFetchApp.fetch = vi.fn(() => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({
+        email: 'owner@example.com', email_verified: 'true', aud: 'dummy-client',
+      }),
+    }));
+    const byId = Code.doPost({
+      parameter: {},
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', idToken: 'dummy-id-token' }),
+      },
+    });
+    const byIdParsed = JSON.parse(byId.text);
+    expect(byIdParsed.ok).toBe(true);
+    expect(byIdParsed.counts['2026-01-01']).toBe(7);
+    expect(byIdParsed.counts[urlFetchPacificDate_()]).toBe(1);
+    // A non-owner ID token does not.
+    global.UrlFetchApp.fetch = vi.fn(() => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({
+        email: 'other@example.com', email_verified: 'true', aud: 'dummy-client',
+      }),
+    }));
+    const otherId = Code.doPost({
+      parameter: {},
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', idToken: 'dummy-id-token' }),
+      },
+    });
+    expect(JSON.parse(otherId.text).ok).toBe(false);
   });
 
 });

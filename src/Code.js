@@ -356,11 +356,22 @@ const TIME_ZONE = 'Asia/Tokyo';
 // to Script Properties only occasionally (see flushUrlFetchCount_),
 // so metering does not add a property write to every fetch.
 // Metering never breaks the caller: every failure is swallowed,
-// and metering itself uses no UrlFetch.
+// and metering itself uses no UrlFetch. It is best-effort and may
+// undercount: an execution that fetches fewer than
+// URLFETCH_FLUSH_MIN_PENDING_ times drops its pending counts at
+// exit instead of paying a Script Properties get+set per
+// execution (20,000 single-fetch executions would otherwise add
+// roughly 40,000 property operations for metering alone), and a
+// flush that cannot take the script lock drops its counts too.
 // Read the counts back with action=urlfetch_stats.
 const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
 const URLFETCH_COUNT_KEEP_DAYS_ = 14;
 const URLFETCH_FLUSH_THRESHOLD_ = 50;
+// Entry-point exit and the 10-second interval flush write only
+// when at least this many counts are pending (see the best-effort
+// note above). The 50-pending flush and the flush before a stats
+// read (low frequency) always write, whatever the pending count.
+const URLFETCH_FLUSH_MIN_PENDING_ = 20;
 const URLFETCH_FLUSH_INTERVAL_MS_ = 10000;
 let urlFetchCleanupDate_ = '';
 // Counts accumulate in memory first; Script Properties are written
@@ -387,40 +398,100 @@ function urlFetchPacificDate_(now) {
 
 // Writes the in-memory pending counts to Script Properties: one
 // get+set per pending day (normally a single day), plus the 14-day
-// cleanup at most once per execution. Called when the pending total
-// reaches URLFETCH_FLUSH_THRESHOLD_, when a fetch arrives at least
-// URLFETCH_FLUSH_INTERVAL_MS_ after the first pending count, before
-// urlFetchStats_ reads, and at the exit of the main entry points.
-// A failed flush drops the pending counts rather than retrying:
-// metering is an approximation against the quota, never worth
-// breaking or slowing the caller for.
-function flushUrlFetchCount_() {
+// cleanup at most once per execution. Called when the pending
+// total reaches URLFETCH_FLUSH_THRESHOLD_, when a fetch arrives at
+// least URLFETCH_FLUSH_INTERVAL_MS_ after the first pending count
+// (with minPending = URLFETCH_FLUSH_MIN_PENDING_, so a handful of
+// counts is kept in memory instead of written), before
+// urlFetchStats_ reads (no minPending: a stats read is low
+// frequency, so it always flushes), and from
+// flushUrlFetchCountOnExit_ at the exit of the main entry points.
+// The get+set runs under LockService.getScriptLock() so concurrent
+// executions cannot read the same current value and overwrite each
+// other's addition. tryLock waits only briefly: metering must not
+// stall the caller, so a flush that cannot take the lock drops
+// its pending counts rather than retrying or writing unlocked.
+// Where LockService is unavailable (unit tests), the write goes
+// ahead unlocked instead of breaking.
+function flushUrlFetchCount_(minPending) {
   try {
     if (!urlFetchPendingTotal_) return;
+    if (minPending && urlFetchPendingTotal_ < minPending) return;
     const pending = urlFetchPending_;
     urlFetchPending_ = {};
     urlFetchPendingTotal_ = 0;
     urlFetchPendingSince_ = 0;
-    const props = PropertiesService.getScriptProperties();
-    const dates = Object.keys(pending).sort();
-    dates.forEach((date) => {
-      const key = URLFETCH_COUNT_PREFIX_ + date;
-      const current = parseInt(props.getProperty(key), 10);
-      props.setProperty(key, String((Number.isFinite(current) ? current : 0) + pending[date]));
-    });
-    const today = dates[dates.length - 1];
-    if (urlFetchCleanupDate_ !== today) {
-      urlFetchCleanupDate_ = today;
-      const cutoff = new Date(today + 'T00:00:00Z');
-      cutoff.setUTCDate(cutoff.getUTCDate() - (URLFETCH_COUNT_KEEP_DAYS_ - 1));
-      const cutoffKey = URLFETCH_COUNT_PREFIX_ + cutoff.toISOString().slice(0, 10);
-      const all = props.getProperties ? props.getProperties() : {};
-      Object.keys(all || {}).forEach((k) => {
-        if (/^urlfetch_count_\d{4}-\d{2}-\d{2}$/.test(k) && k < cutoffKey) {
-          try { props.deleteProperty(k); } catch (err) { /* ignore */ }
-        }
-      });
+    let lock = null;
+    let lockAcquired = false;
+    if (typeof LockService !== 'undefined' && LockService
+        && typeof LockService.getScriptLock === 'function') {
+      try {
+        lock = LockService.getScriptLock();
+      } catch (err) {
+        // Lock service present but failing: drop the counts
+        // instead of writing unlocked and risking an overwrite.
+        return;
+      }
     }
+    if (lock && typeof lock.tryLock === 'function') {
+      let alreadyHeld = false;
+      try {
+        alreadyHeld = typeof lock.hasLock === 'function' && lock.hasLock();
+      } catch (err) { alreadyHeld = false; }
+      if (!alreadyHeld) {
+        let acquired = false;
+        try { acquired = lock.tryLock(500); } catch (err) { acquired = false; }
+        if (!acquired) return; // drop pending; never stall the caller
+        lockAcquired = true;
+      }
+      // alreadyHeld: the caller already holds the script lock, so
+      // this execution is exclusive already. Do not release a lock
+      // this flush did not take (tryLock is a no-op then, and
+      // releaseLock would drop the caller's lock early).
+    }
+    try {
+      const props = PropertiesService.getScriptProperties();
+      const dates = Object.keys(pending).sort();
+      dates.forEach((date) => {
+        const key = URLFETCH_COUNT_PREFIX_ + date;
+        const current = parseInt(props.getProperty(key), 10);
+        props.setProperty(key, String((Number.isFinite(current) ? current : 0) + pending[date]));
+      });
+      const today = dates[dates.length - 1];
+      if (urlFetchCleanupDate_ !== today) {
+        urlFetchCleanupDate_ = today;
+        const cutoff = new Date(today + 'T00:00:00Z');
+        cutoff.setUTCDate(cutoff.getUTCDate() - (URLFETCH_COUNT_KEEP_DAYS_ - 1));
+        const cutoffKey = URLFETCH_COUNT_PREFIX_ + cutoff.toISOString().slice(0, 10);
+        const all = props.getProperties ? props.getProperties() : {};
+        Object.keys(all || {}).forEach((k) => {
+          if (/^urlfetch_count_\d{4}-\d{2}-\d{2}$/.test(k) && k < cutoffKey) {
+            try { props.deleteProperty(k); } catch (err) { /* ignore */ }
+          }
+        });
+      }
+    } finally {
+      if (lockAcquired) {
+        try { lock.releaseLock(); } catch (err) { /* ignore */ }
+      }
+    }
+  } catch (err) { /* metering must never break the caller */ }
+}
+
+// Entry-point exit flush: write only when at least
+// URLFETCH_FLUSH_MIN_PENDING_ counts are pending; below that, drop
+// them. Best-effort undercount, on purpose: most executions fetch
+// once or twice, and a Properties get+set for each of those would
+// cost about two property operations per fetch metered.
+function flushUrlFetchCountOnExit_() {
+  try {
+    if (urlFetchPendingTotal_ >= URLFETCH_FLUSH_MIN_PENDING_) {
+      flushUrlFetchCount_();
+      return;
+    }
+    urlFetchPending_ = {};
+    urlFetchPendingTotal_ = 0;
+    urlFetchPendingSince_ = 0;
   } catch (err) { /* metering must never break the caller */ }
 }
 
@@ -431,7 +502,9 @@ function recordUrlFetch_(count) {
     const now = Date.now();
     if (urlFetchPendingTotal_ > 0 && urlFetchPendingSince_
         && now - urlFetchPendingSince_ >= URLFETCH_FLUSH_INTERVAL_MS_) {
-      flushUrlFetchCount_();
+      // Interval flush, but only once enough counts are pending;
+      // below that they stay in memory and keep accumulating.
+      flushUrlFetchCount_(URLFETCH_FLUSH_MIN_PENDING_);
     }
     const today = urlFetchPacificDate_();
     if (!urlFetchPendingTotal_) urlFetchPendingSince_ = now;
@@ -619,6 +692,28 @@ function isAuthenticated(source) {
   if (!source) return false;
   if (isAuthorized(source.token)) return true;
   return validateSession(source.sessionToken);
+}
+
+// Owner authentication only, for urlfetch_stats: a live owner web
+// session or a verifiable owner Google ID token. The shared
+// API_TOKEN deliberately does not qualify: it is held by scripts
+// and peer deployments, and the consumption counts are the
+// owner's alone to read.
+function isOwnerAuthenticated(source) {
+  if (!source) return false;
+  if (source.sessionToken) {
+    try {
+      if (validateSession(source.sessionToken)) return true;
+    } catch (err) { /* fall through to the ID token */ }
+  }
+  if (source.idToken) {
+    try {
+      return Boolean(verifyIdToken(source.idToken));
+    } catch (err) {
+      return false;
+    }
+  }
+  return false;
 }
 
 // The RSS feed has its own token, like the owner's other feeds
@@ -1432,7 +1527,7 @@ function peerReferencedAttachmentIds() {
 // files. Runnable by hand from the editor; logs and returns the
 // counts.
 export function cleanupOrphanAttachments() {
-  try { return cleanupOrphanAttachments_(); } finally { flushUrlFetchCount_(); }
+  try { return cleanupOrphanAttachments_(); } finally { flushUrlFetchCountOnExit_(); }
 }
 function cleanupOrphanAttachments_() {
   const summary = {
@@ -2547,7 +2642,7 @@ function errorMessage(err) {
 }
 
 export function collectReplies() {
-  try { return collectReplies_(); } finally { flushUrlFetchCount_(); }
+  try { return collectReplies_(); } finally { flushUrlFetchCountOnExit_(); }
 }
 function collectReplies_() {
   const lock = LockService.getScriptLock();
@@ -3103,7 +3198,7 @@ function doGroupAction(args) {
 // ---------------------------------------------------------------- HTTP
 
 export function doGet(e) {
-  try { return doGet_(e); } finally { flushUrlFetchCount_(); }
+  try { return doGet_(e); } finally { flushUrlFetchCountOnExit_(); }
 }
 function doGet_(e) {
   const params = (e && e.parameter) || {};
@@ -3120,8 +3215,11 @@ function doGet_(e) {
       if (!isRssAuthorized(params.token)) return fail(new Error('unauthorized'));
       return doRss();
     }
+    if (params.action === 'urlfetch_stats') {
+      if (!isOwnerAuthenticated(params)) return fail(new Error('unauthorized'));
+      return jsonOut(urlFetchStats_());
+    }
     if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
-    if (params.action === 'urlfetch_stats') return jsonOut(urlFetchStats_());
     if (params.action === 'result') return jsonOut(doResult(params.id, params.app, params.collect));
     if (isGroupAction(params.action)) {
       if (!validateSession(params.sessionToken)) return fail(new Error('unauthorized'));
@@ -3139,7 +3237,7 @@ function doGet_(e) {
 }
 
 export function doPost(e) {
-  try { return doPost_(e); } finally { flushUrlFetchCount_(); }
+  try { return doPost_(e); } finally { flushUrlFetchCountOnExit_(); }
 }
 function doPost_(e) {
   const contents = (e && e.postData && e.postData.contents) || '';
@@ -3185,8 +3283,11 @@ function doPost_(e) {
         if (!validateSession(body.sessionToken)) return fail(new Error('unauthorized'));
         return jsonOut(doGroupAction(body));
       }
+      if (body.action === 'urlfetch_stats') {
+        if (!isOwnerAuthenticated(body)) return fail(new Error('unauthorized'));
+        return jsonOut(urlFetchStats_());
+      }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
-      if (body.action === 'urlfetch_stats') return jsonOut(urlFetchStats_());
       if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind, body.attachments, body.app));
       if (body.action === 'upload') return jsonOut(doUpload(body.name, body.contentType, body.dataBase64));
       if (body.action === 'upload_chunk') return jsonOut(doUploadChunk(body));
@@ -3248,4 +3349,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_ };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isOwnerAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_ };
