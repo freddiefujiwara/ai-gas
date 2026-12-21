@@ -26,6 +26,7 @@ export function installGroupFixture() {
   const files = new Map();
   const sheets = {};
   const cache = new Map();
+  const cacheTtls = new Map();
   const options = {};
   let counter = 0;
   let uuid = 0;
@@ -82,7 +83,7 @@ export function installGroupFixture() {
   });
   stub('CacheService', { getScriptCache: () => ({
     get: (k) => cache.get(k),
-    put: (k, v) => { cache.set(k, v); },
+    put: (k, v, ttl) => { cache.set(k, v); cacheTtls.set(k, ttl); },
   }) });
   stub('LockService', { getScriptLock: () => ({ tryLock: () => true, releaseLock() {} }) });
   stub('Utilities', {
@@ -165,7 +166,7 @@ export function installGroupFixture() {
     : doPost({ postData: { contents: JSON.stringify({ sessionToken, ...body }) } })).text);
 
   return {
-    api, sessionToken, settings, channels, feeds, writes, calls, files, sheets, cache, options,
+    api, sessionToken, settings, channels, feeds, writes, calls, files, sheets, cache, cacheTtls, options,
     addReply: (channel, thread, text, user, extra = {}) =>
       feeds.get(channel).push({ ts: timestamp(), thread_ts: thread, text, user, ...extra }),
     clearCollectDebounce() {
