@@ -1575,6 +1575,18 @@ function slackRequestError(message, rateLimited) {
   return error;
 }
 
+// Safe failure classification for logs: method name, HTTP status
+// (or 'network' when fetch threw before any response), and the
+// Slack error code when it has the usual snake_case shape. Never
+// includes the token, response body, headers, or payload.
+function slackFailureDetail(method, status, code) {
+  const safeMethod = /^[a-z][a-zA-Z.]*$/.test(method || '') ? method : 'unknown';
+  const safeStatus = Number.isInteger(status) ? String(status) : 'network';
+  const safeCode = typeof code === 'string' && /^[a-z][a-z0-9_]*$/.test(code)
+    ? ' code=' + code : '';
+  return ' (method=' + safeMethod + ' status=' + safeStatus + safeCode + ')';
+}
+
 function slackCall(method, params) {
   const token = slackToken();
   let result;
@@ -1592,11 +1604,17 @@ function slackCall(method, params) {
     result = JSON.parse(response.getContentText());
   } catch {
     // Do not show the token or the remote response in the logs.
-    throw slackRequestError('Slack request failed', status === 429);
+    throw slackRequestError(
+      'Slack request failed' + slackFailureDetail(method, status),
+      status === 429,
+    );
   }
   if (!result || result.ok !== true) {
     const code = result && typeof result.error === 'string' ? result.error : 'unknown';
-    throw slackRequestError('Slack request failed: ' + code, code === 'ratelimited');
+    throw slackRequestError(
+      'Slack request failed' + slackFailureDetail(method, status, code),
+      code === 'ratelimited',
+    );
   }
   return result;
 }
@@ -1688,14 +1706,15 @@ function postToSlack(engine, text, threadTs) {
     parsed = parseSlackMcpBody(response.getContentText());
   } catch {
     // Do not show the token or the remote response in the logs.
-    throw slackRequestError('Slack MCP request failed', status === 429);
+    throw slackRequestError(
+      'Slack MCP request failed' + slackFailureDetail('slack_send_message', status),
+      status === 429,
+    );
   }
   if (status !== 200 || !parsed || parsed.error || !parsed.result || parsed.result.isError) {
-    const detail = parsed && parsed.error && typeof parsed.error.message === 'string'
-      ? parsed.error.message
-      : '';
+    const mcpCode = parsed?.error?.data?.error || parsed?.result?.structuredContent?.error;
     throw slackRequestError(
-      'Slack MCP request failed' + (detail && engine !== DUET_ENGINE ? ': ' + detail : ''),
+      'Slack MCP request failed' + slackFailureDetail('slack_send_message', status, mcpCode),
       status === 429 || parsed?.error?.data?.error === 'ratelimited'
         || parsed?.result?.structuredContent?.error === 'ratelimited',
     );

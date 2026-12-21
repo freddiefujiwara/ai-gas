@@ -51,7 +51,7 @@ describe('group diagnostics over Apps Script HTTP', () => {
     ]);
   });
 
-  it.each([[429, 'Slack request failed'], [200, 'Slack request failed: ratelimited']])(
+  it.each([[429, 'Slack request failed (method=conversations.replies status=429)'], [200, 'Slack request failed (method=conversations.replies status=200 code=ratelimited)']])(
     'recognizes upstream throttling with HTTP %i while retaining the exact client error',
     (status, error) => {
       expect(create().ok).toBe(true);
@@ -65,6 +65,19 @@ describe('group diagnostics over Apps Script HTTP', () => {
       expect(witnessed()).toEqual([event('group_snapshot', 'request', 'upstream_rate_limited')]);
     },
   );
+
+  it.each([
+    ['HTTP 500', () => response(500, { detail: 'private response marker' }),
+      'Slack request failed (method=conversations.replies status=500)'],
+    ['network throw', () => { throw new Error('private network marker'); },
+      'Slack request failed (method=conversations.replies status=network)'],
+  ])('classifies %s without leaking the response', (_label, handler, error) => {
+    expect(create().ok).toBe(true);
+    intercept((url) => matches(url, 'conversations.replies') ? handler() : null);
+    const output = api('group_snapshot');
+    expect(output).toEqual({ ok: false, error });
+    expect(JSON.stringify(output)).not.toMatch(/private|marker|token|dummy/i);
+  });
 
   it('records a truly unconfirmed shared send but never logs the message or re-posts it', () => {
     expect(create().ok).toBe(true);
@@ -125,7 +138,7 @@ describe('group diagnostics over Apps Script HTTP', () => {
     intercept((url) => matches(url, 'conversations.replies')
       ? response(200, { ok: false, error: 'private marker ratelimited' })
       : null);
-    expect(api('group_snapshot')).toEqual({ ok: false, error: 'Slack request failed: private marker ratelimited' });
+    expect(api('group_snapshot')).toEqual({ ok: false, error: 'Slack request failed (method=conversations.replies status=200)' });
     expect(witnessed()).toEqual([]);
   });
 
