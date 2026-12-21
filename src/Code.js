@@ -2720,15 +2720,18 @@ function verifyGroupRoute(recipient, route) {
   throw new Error('configured group recipient could not be verified');
 }
 
-// Capability checks run on every list read and cost four Slack
-// conversations.info calls, so both outcomes are cached: success for
-// 10 minutes, failure for 60 seconds. Without the negative cache one
-// rate-limited verification makes every following list hammer Slack
-// again and the group entry silently never comes back. Semantics are
-// unchanged (a failed verification still hides the group, and the
-// send/read paths still verify fresh); only the retry cadence and
-// the failure visibility change.
-const GROUP_CAPABILITY_OK_TTL_SECONDS = 600;
+// List visibility is not authorization: the capability flag only
+// decides whether the group entry and rows show in the owner's list.
+// A transient Slack failure must not make the whole feature vanish
+// (2026-12-22: intermittent Slack errors hid the group for hours),
+// so a complete, well-formed config is enough to show it. The
+// verification still runs (cached: success 6 hours, the CacheService
+// maximum; failure 60 seconds so lists do not hammer Slack) purely
+// to log classified failures. Actual group actions
+// (create/read/send/delete) keep their own fresh live verification
+// and stay fail-closed; if Slack is down they surface a real error
+// instead of the feature silently disappearing.
+const GROUP_CAPABILITY_OK_TTL_SECONDS = 21600;
 const GROUP_CAPABILITY_FAIL_TTL_SECONDS = 60;
 const GROUP_CAPABILITY_STAGES = ['capability_group', 'capability_muse', 'capability_instinct', 'capability_duet'];
 const GROUP_CAPABILITY_OUTCOMES = ['upstream_rate_limited', 'upstream_unavailable', 'verification_failed'];
@@ -2758,9 +2761,9 @@ function groupCapability() {
   let cache;
   try { cache = CacheService.getScriptCache(); } catch { /* optional */ }
   try {
-    const cached = cache?.get(key);
-    if (cached === '1') return true;
-    if (cached === '0') return false;
+    // Either cached outcome means "recently checked": show the group
+    // without touching Slack again until the entry expires.
+    if (cache?.get(key)) return true;
   } catch { /* a broken cache just means verify fresh */ }
   let stage = 'capability_group';
   try {
@@ -2772,7 +2775,9 @@ function groupCapability() {
   } catch (error) {
     logGroupCapabilityFailure(stage, error);
     try { cache?.put(key, '0', GROUP_CAPABILITY_FAIL_TTL_SECONDS); } catch { /* optional */ }
-    return false;
+    // Stale-while-error: config is present, so keep the group
+    // visible; actions will fail closed with a real error.
+    return true;
   }
   try { cache?.put(key, '1', GROUP_CAPABILITY_OK_TTL_SECONDS); } catch { /* optional */ }
   return true;
