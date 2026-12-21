@@ -9,7 +9,7 @@ let log;
 const api = (action, fields = {}, method) => fixture.api({ action, groupId, ...fields }, method);
 const create = () => api('group_create', { clientGroupId: groupId, title: 'synthetic private title' });
 const send = () => api('group_send', { clientMessageId: messageId, text: message });
-const event = (action, stage, outcome) => ({ message: 'ai_group_diagnostic', action, stage, outcome });
+const event = (action, stage, outcome) => ({ message: 'ai_group_diagnostic ' + action + ' ' + stage + ' ' + outcome, action, stage, outcome });
 const witnessed = () => log.mock.calls.map(([entry]) => entry);
 const response = (status, body) => ({
   getResponseCode: () => status,

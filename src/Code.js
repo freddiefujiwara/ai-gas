@@ -2761,7 +2761,7 @@ function groupDiagnostics(action) {
     if (seen.has(key)) return;
     seen.add(key);
     try {
-      Logger.log({ message: 'ai_group_diagnostic', action, stage, outcome });
+      Logger.log({ message: 'ai_group_diagnostic ' + action + ' ' + stage + ' ' + outcome, action, stage, outcome });
     } catch { /* diagnostics must not affect the request */ }
   };
 }
