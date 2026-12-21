@@ -2720,22 +2720,62 @@ function verifyGroupRoute(recipient, route) {
   throw new Error('configured group recipient could not be verified');
 }
 
+// Capability checks run on every list read and cost four Slack
+// conversations.info calls, so both outcomes are cached: success for
+// 10 minutes, failure for 60 seconds. Without the negative cache one
+// rate-limited verification makes every following list hammer Slack
+// again and the group entry silently never comes back. Semantics are
+// unchanged (a failed verification still hides the group, and the
+// send/read paths still verify fresh); only the retry cadence and
+// the failure visibility change.
+const GROUP_CAPABILITY_OK_TTL_SECONDS = 600;
+const GROUP_CAPABILITY_FAIL_TTL_SECONDS = 60;
+const GROUP_CAPABILITY_STAGES = ['capability_group', 'capability_muse', 'capability_instinct', 'capability_duet'];
+const GROUP_CAPABILITY_OUTCOMES = ['upstream_rate_limited', 'upstream_unavailable', 'verification_failed'];
+
+// Same allowlisted shape as groupDiagnostics below: fixed stage and
+// outcome words only, never the underlying error or any identifier.
+function logGroupCapabilityFailure(stage, error) {
+  const outcome = slackRateLimits.has(error)
+    ? 'upstream_rate_limited'
+    : /could not be verified/.test(String(error?.message || ''))
+      ? 'verification_failed'
+      : 'upstream_unavailable';
+  if (!GROUP_CAPABILITY_STAGES.includes(stage) || !GROUP_CAPABILITY_OUTCOMES.includes(outcome)) return;
+  try {
+    Logger.log({
+      message: 'ai_group_diagnostic list ' + stage + ' ' + outcome,
+      action: 'list', stage, outcome,
+    });
+  } catch { /* diagnostics must not affect the request */ }
+}
+
 function groupCapability() {
   const settings = groupConfig();
   if (!settings) return false;
+  const key = 'group-ready:' + settings.channel + ':' + settings.name + ':'
+    + Object.values(settings.routes).map((r) => r.channel).join(':');
+  let cache;
+  try { cache = CacheService.getScriptCache(); } catch { /* optional */ }
   try {
-    const key = 'group-ready:' + settings.channel + ':' + settings.name + ':'
-      + Object.values(settings.routes).map((r) => r.channel).join(':');
-    let cache;
-    try { cache = CacheService.getScriptCache(); } catch { /* optional */ }
-    if (cache?.get(key) === '1') return true;
+    const cached = cache?.get(key);
+    if (cached === '1') return true;
+    if (cached === '0') return false;
+  } catch { /* a broken cache just means verify fresh */ }
+  let stage = 'capability_group';
+  try {
     verifyGroup(settings);
-    Object.entries(settings.routes).forEach(([recipient, route]) => verifyGroupRoute(recipient, route));
-    try { cache?.put(key, '1', 60); } catch { /* optional */ }
-    return true;
-  } catch {
+    for (const [recipient, route] of Object.entries(settings.routes)) {
+      stage = 'capability_' + recipient;
+      verifyGroupRoute(recipient, route);
+    }
+  } catch (error) {
+    logGroupCapabilityFailure(stage, error);
+    try { cache?.put(key, '0', GROUP_CAPABILITY_FAIL_TTL_SECONDS); } catch { /* optional */ }
     return false;
   }
+  try { cache?.put(key, '1', GROUP_CAPABILITY_OK_TTL_SECONDS); } catch { /* optional */ }
+  return true;
 }
 
 function groupRecordRows() {
