@@ -218,3 +218,16 @@ per pass with a short cache throttle/rotation. v1 collects for up to 48 hours,
 and keeps a final result's thread eligible for a further 15 minutes.
 No live Slack, Drive visibility, media comprehension, or deployment
 verification is implied by the mocked test suite.
+
+Group failures can produce an Apps Script log line
+`ai_group_diagnostic <action> <stage> <outcome>`, also available as structured
+fields where Cloud Logging is enabled:
+`lock_busy` is script lock contention, `upstream_rate_limited` is a Slack
+rate-limit status/code, and `submission_unconfirmed` means a saved write
+intent has no confirmed Slack acknowledgement. The last outcome is not
+evidence that Slack did or did not receive the operation; it never authorizes
+an automatic retry. A recovered acknowledgement is not logged as
+unconfirmed. Logs are deduplicated within each request and contain no
+message bodies, provider responses, credentials, or identifiers.
+If the production web app's execution logs are not visible, Cloud project
+and log access must be configured separately; this change grants no access.

@@ -99,6 +99,7 @@ export function createGroupChat(deps) {
   const {
     config, save, load, now, owner, verify, verifyRoute, call, sendRoute, nudge,
     checkLimit, resolveAttachments, attachmentLinks, readAgentReply,
+    reportRateLimit = () => {}, reportUnconfirmed = () => {},
   } = deps;
 
   function roomFor(id, channel) {
@@ -148,15 +149,29 @@ export function createGroupChat(deps) {
     return result.ts;
   }
 
+  // Only diagnose missing acknowledgements after a write intent was saved.
+  // A matching marker proves the write happened even when Slack's reply was lost.
+  function reconcile(stage, channel, thread, marker) {
+    try {
+      const ts = findPostedMarker(channel, thread, marker);
+      if (!ts) reportUnconfirmed(stage);
+      return ts;
+    } catch (error) {
+      reportUnconfirmed(stage);
+      throw error; // Preserve the existing response and error classification.
+    }
+  }
+
   function rootFor(room) {
     if (room.ts) return room.ts;
     const marker = groupMark('root', room.id);
     if (!room.submitting) {
       room.submitting = true;
       save(room);
-      try { room.ts = post(room.channel, '', '/ai グループ: ' + room.title, marker); } catch { /* reconcile */ }
+      try { room.ts = post(room.channel, '', '/ai グループ: ' + room.title, marker); }
+      catch (error) { reportRateLimit('room_post', error); /* reconcile */ }
     }
-    if (!room.ts) room.ts = findPostedMarker(room.channel, '', marker);
+    if (!room.ts) room.ts = reconcile('room_post', room.channel, '', marker);
     if (!room.ts) throw new Error('group creation unconfirmed; do not submit with a different ID');
     save(room);
     return room.ts;
@@ -221,9 +236,10 @@ export function createGroupChat(deps) {
       if (!message.submitting) {
         message.submitting = true;
         save(message); // Includes attachment references; sweep must not drop an in-flight upload.
-        try { message.ts = post(room.channel, root, sharedText, marker); } catch { /* reconcile */ }
+        try { message.ts = post(room.channel, root, sharedText, marker); }
+        catch (error) { reportRateLimit('shared_post', error); /* reconcile */ }
       }
-      if (!message.ts) message.ts = findPostedMarker(room.channel, root, marker);
+      if (!message.ts) message.ts = reconcile('shared_post', room.channel, root, marker);
       if (!message.ts) throw new Error('message submission unconfirmed; retry the same draft only');
       save(message);
     }
@@ -254,12 +270,15 @@ export function createGroupChat(deps) {
         }
         if (!GROUP_TS.test(slot.ts || '')) {
           delete slot.ts;
+          reportUnconfirmed('recipient_dispatch');
           continue;
         }
         slot.state = 'sent';
         save(message);
         nudge(recipient, message.id);
-      } catch {
+      } catch (error) {
+        reportRateLimit('recipient_dispatch', error);
+        if (slot.started && !GROUP_TS.test(slot.ts || '')) reportUnconfirmed('recipient_dispatch');
         // Don't automatically retry an uncertain remote write, and don't block other recipients.
         slot.state = slot.started ? 'unknown' : 'pending';
         save(message);
@@ -324,7 +343,7 @@ export function createGroupChat(deps) {
               ? '\n\n（応答の添付はこのグループに転載していません。）' : '';
             try {
               relay.ts = post(room.channel, room.ts, '【' + label + '】' + result.text + attachmentNotice, marker);
-            } catch { /* reconcile */ }
+            } catch (error) { reportRateLimit('reply_collection', error); /* reconcile */ }
           }
           if (!relay.ts) relay.ts = findPostedMarker(room.channel, room.ts, marker);
           if (!relay.ts) continue;
@@ -336,7 +355,10 @@ export function createGroupChat(deps) {
         }
         slot.cursor = nextPage(page);
         save(entry);
-      } catch { /* a later refresh can recover without resending */ }
+      } catch (error) {
+        reportRateLimit('reply_collection', error);
+        // A later refresh can recover without resending.
+      }
     }
   }
 
