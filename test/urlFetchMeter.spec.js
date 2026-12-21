@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import * as Code from '../src/Code.js';
-const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_ } = Code;
+const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_ } = Code;
 // UrlFetch consumption meter: daily counts in Script Properties
 // under urlfetch_count_YYYY-MM-DD (Pacific Time), read back with
 // action=urlfetch_stats. Fixtures are dummy data only.
@@ -56,7 +56,7 @@ const shiftDate = (dateStr, days) => {
 };
 
 describe('UrlFetch consumption meter', () => {
-  beforeEach(installGlobals);
+  beforeEach(() => { flushUrlFetchCount_(); installGlobals(); });
 
   // First on purpose: the old-key cleanup runs once per execution
   // (module state), so it must be exercised before other counts.
@@ -68,6 +68,9 @@ describe('UrlFetch consumption meter', () => {
 
     meteredFetch_('https://example.com/', { muteHttpExceptions: true });
 
+    // Batched in memory: nothing is written until a flush.
+    expect(props['urlfetch_count_' + today]).toBeUndefined();
+    flushUrlFetchCount_();
     expect(props['urlfetch_count_' + today]).toBe('1');
     expect(props['urlfetch_count_' + shiftDate(today, -20)]).toBeUndefined();
     expect(props['urlfetch_count_' + shiftDate(today, -13)]).toBe('50');
@@ -88,13 +91,46 @@ describe('UrlFetch consumption meter', () => {
     ]);
 
     expect(responses).toHaveLength(3);
+    expect(props['urlfetch_count_' + today]).toBe('5');
+    flushUrlFetchCount_();
     expect(props['urlfetch_count_' + today]).toBe('9');
     expect(global.UrlFetchApp.fetch).toHaveBeenCalledWith('https://example.com/a');
   });
 
   it('does not create a count for an empty fetchAll', () => {
     meteredFetchAll_([]);
+    flushUrlFetchCount_();
     expect(Object.keys(props).filter((k) => k.startsWith('urlfetch_count_'))).toEqual([]);
+  });
+
+  it('batches counts in memory and flushes at 50 pending', () => {
+    const today = urlFetchPacificDate_();
+    for (let i = 0; i < 49; i += 1) meteredFetch_('https://example.com/');
+    // Nothing has been written to Script Properties yet.
+    expect(props['urlfetch_count_' + today]).toBeUndefined();
+    meteredFetch_('https://example.com/');
+    expect(props['urlfetch_count_' + today]).toBe('50');
+  });
+
+  it('flushes on the first fetch at least 10 seconds after the first pending count', () => {
+    const today = urlFetchPacificDate_();
+    let now = Date.now();
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      meteredFetch_('https://example.com/a');
+      now += 9999;
+      meteredFetch_('https://example.com/b');
+      expect(props['urlfetch_count_' + today]).toBeUndefined();
+      now += 1;
+      meteredFetch_('https://example.com/c');
+      // The first two counts flushed; the third is still pending.
+      expect(props['urlfetch_count_' + today]).toBe('2');
+      // Reading the stats flushes the rest before reporting.
+      expect(urlFetchStats_().counts[today]).toBe(3);
+      expect(props['urlfetch_count_' + today]).toBe('3');
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it('uses the Pacific Time date (quota reset), in winter and summer', () => {
