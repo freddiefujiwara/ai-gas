@@ -309,4 +309,35 @@ describe('UrlFetch consumption meter', () => {
     expect(JSON.parse(otherId.text).ok).toBe(false);
   });
 
+  it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', () => {
+    props['urlfetch_count_2026-01-01'] = '7';
+    props.URLFETCH_STATS_TOKEN = 'dummy-stats-token';
+    const got = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(got.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    const posted = Code.doPost({
+      parameter: {},
+      postData: {
+        contents: JSON.stringify({ action: 'urlfetch_stats', token: 'dummy-stats-token' }),
+      },
+    });
+    expect(JSON.parse(posted.text)).toEqual({ ok: true, counts: { '2026-01-01': 7 } });
+    const wrong = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'wrong-stats-token' },
+    });
+    expect(JSON.parse(wrong.text).ok).toBe(false);
+    // The stats token opens nothing else.
+    const other = Code.doGet({
+      parameter: { action: 'list', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(other.text).ok).toBe(false);
+    // While the property is unset the token path fails closed.
+    delete props.URLFETCH_STATS_TOKEN;
+    const unset = Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    });
+    expect(JSON.parse(unset.text).ok).toBe(false);
+  });
+
 });

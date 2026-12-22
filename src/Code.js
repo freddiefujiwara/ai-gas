@@ -363,7 +363,8 @@ const TIME_ZONE = 'Asia/Tokyo';
 // execution (20,000 single-fetch executions would otherwise add
 // roughly 40,000 property operations for metering alone), and a
 // flush that cannot take the script lock drops its counts too.
-// Read the counts back with action=urlfetch_stats.
+// Read the counts back with action=urlfetch_stats (owner
+// authentication, or the dedicated URLFETCH_STATS_TOKEN below).
 const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
 const URLFETCH_COUNT_KEEP_DAYS_ = 14;
 const URLFETCH_FLUSH_THRESHOLD_ = 50;
@@ -714,6 +715,17 @@ function isOwnerAuthenticated(source) {
     }
   }
   return false;
+}
+
+// The UrlFetch counts also have a dedicated stats-only token
+// (URLFETCH_STATS_TOKEN script property, same pattern as
+// statusboard-gas): a collector holding only that token can read
+// action=urlfetch_stats without a live owner session / ID token,
+// and the token opens nothing else. It fails closed while the
+// property is unset; owner authentication keeps working as before.
+function isUrlFetchStatsAuthorized(source) {
+  return constantTimeEqual(source.token, getProp('URLFETCH_STATS_TOKEN'))
+    || isOwnerAuthenticated(source);
 }
 
 // The RSS feed has its own token, like the owner's other feeds
@@ -3216,7 +3228,7 @@ function doGet_(e) {
       return doRss();
     }
     if (params.action === 'urlfetch_stats') {
-      if (!isOwnerAuthenticated(params)) return fail(new Error('unauthorized'));
+      if (!isUrlFetchStatsAuthorized(params)) return fail(new Error('unauthorized'));
       return jsonOut(urlFetchStats_());
     }
     if (!isAuthenticated(params)) return fail(new Error('unauthorized'));
@@ -3284,7 +3296,7 @@ function doPost_(e) {
         return jsonOut(doGroupAction(body));
       }
       if (body.action === 'urlfetch_stats') {
-        if (!isOwnerAuthenticated(body)) return fail(new Error('unauthorized'));
+        if (!isUrlFetchStatsAuthorized(body)) return fail(new Error('unauthorized'));
         return jsonOut(urlFetchStats_());
       }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
