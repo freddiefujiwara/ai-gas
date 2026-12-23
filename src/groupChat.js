@@ -247,6 +247,11 @@ export function createGroupChat(deps) {
       room.updatedAt = message.createdAt;
       save(room);
     }
+    dispatch(room, message, text, settings, id);
+    return { ok: true, message: projectUser(message, text) };
+  }
+
+  function dispatch(room, message, text, settings, id) {
     for (const slot of message.deliveries) {
       if (slot.ts || slot.state === 'failed') continue;
       const { recipient } = slot;
@@ -284,7 +289,6 @@ export function createGroupChat(deps) {
         save(message);
       }
     }
-    return { ok: true, message: projectUser(message, text) };
   }
 
   function projectUser(message, text) {
@@ -362,6 +366,55 @@ export function createGroupChat(deps) {
     }
   }
 
+
+  // Slack-direct mentions: owner posts in a group thread that did not come
+  // through /ai have no record/marker. Adopt recent ones with mentions into
+  // the same delivery pipeline so @Duet/@Instinct/@Muse/@all trigger agents
+  // exactly like /ai sends. Dedup is the stored record keyed by Slack ts;
+  // agent replies (【Name】…) and managed posts (marker) are never adopted.
+  function scan(settings) {
+    const at = Date.parse(now());
+    const roots = load('roots').filter((r) => r.channel === settings.channel && r.ts && !r.deleted
+      && at - Date.parse(r.updatedAt) <= GROUP_REPLY_WINDOW_MS)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, GROUP_WORK_PER_READ);
+    let adopted = 0;
+    for (const room of roots) {
+      try {
+        const rows = load('groupRows', room.id);
+        const known = new Set(rows.filter((r) => r.ts).map((r) => r.ts));
+        const page = replyPage(room.channel, room.ts, '');
+        for (const m of page.messages) {
+          if (!groupSlackMessage(m, room.channel, room.ts) || m.user !== owner() || known.has(m.ts)) continue;
+          const raw = String(m.text || '');
+          if (GROUP_MARKER.test(raw.split('\n').pop())) continue;
+          if (/^【(?:Muse|Instinct|Duet)(?:・受付)?】/.test(raw)) continue;
+          if (at - Number(m.ts) * 1000 > GROUP_REPLY_WINDOW_MS) continue;
+          const text = groupDecodeText(raw);
+          const mentions = groupMentions(text);
+          if (!mentions.length) continue;
+          const id = 'slack-' + m.ts.replace('.', '');
+          if (load('msg', room.id + ':' + id)) continue;
+          const message = {
+            kind: 'msg', id: room.id + ':' + id, groupId: room.id,
+            fingerprint: deps.fingerprint(JSON.stringify([text, []])),
+            attachments: [], createdAt: new Date(Number(m.ts) * 1000).toISOString(), ts: m.ts,
+            deliveries: mentions.map((recipient) => ({ recipient, state: 'pending' })),
+          };
+          save(message);
+          dispatch(room, message, text, settings, id);
+          adopted++;
+        }
+        // Relay any replies to adopted/managed deliveries too.
+        const rows2 = load('groupRows', room.id);
+        collect(room, rows2.filter((r) => r.kind === 'msg'),
+          new Map(rows2.filter((r) => r.kind === 'reply').map((r) => [r.id, r])), settings);
+      } catch (error) {
+        reportRateLimit('reply_collection', error);
+      }
+    }
+    return { ok: true, adopted };
+  }
+
   function read(room, settings, args, snapshot = false) {
     const root = snapshot ? room.ts : rootFor(room);
     if (!root) throw new Error('group creation unconfirmed');
@@ -424,6 +477,7 @@ export function createGroupChat(deps) {
       return { ok: true, groups, capabilities: { groupChat: true } };
     }
     if (action === 'group_create') return create(args, settings);
+    if (action === 'group_scan') return scan(settings);
     const room = roomFor(args.groupId, settings.channel);
     if (action === 'group_delete') {
       // Tombstone only: the Slack thread stays in the private channel,

@@ -234,3 +234,23 @@ describe('group chat', () => {
     expect(rss()).not.toContain('Duetの答え');
   });
 });
+
+describe('slack-direct group mentions', () => {
+  it('scan adopts owner Slack mentions once and dispatches like /ai', async () => {
+    const { scanGroupMentions } = await import('../src/Code.js');
+    expect(create().ok).toBe(true);
+    const root = f.writes[0].ts;
+    f.addReply('CGROUP', root, '@Duet @Instinct ダミー依頼です', 'UOWNER');
+    f.feeds.get('CGROUP').at(-1).ts = (Date.now() / 1000).toFixed(6);
+    f.addReply('CGROUP', root, 'メンションなしメモ', 'UOWNER');
+    f.addReply('CGROUP', root, '【Duet】@all 返信です', 'UOWNER');
+    expect(scanGroupMentions()).toEqual({ ok: true, adopted: 1 });
+    expect(f.writes.map((w) => w.channel)).toContain('CDUET');
+    expect(f.writes.map((w) => w.channel)).toContain('DINSTINCT');
+    expect(f.calls.filter((c) => c.type === 'duet-wake')).toHaveLength(1);
+    // Second scan: dedup by stored record, no re-dispatch.
+    const before = f.writes.length;
+    expect(scanGroupMentions().adopted).toBe(0);
+    expect(f.writes.length).toBe(before);
+  });
+});

@@ -2720,6 +2720,7 @@ function collectReplies_() {
     });
 
     purgeOldRows(now);
+    ensureGroupScanTrigger();
     syncPollingTrigger(anyCollectable || hasCollectableRequests());
   } finally {
     lock.releaseLock();
@@ -3198,6 +3199,7 @@ function doGroupAction(args) {
     throw new Error('group chat busy');
   }
   try {
+    ensureGroupScanTrigger();
     return newGroupHandler(diagnose)(args.action, args);
   } catch (error) {
     if (slackRateLimits.has(error)) diagnose('request', 'upstream_rate_limited');
@@ -3205,6 +3207,33 @@ function doGroupAction(args) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// Slack-direct group mentions (@Duet/@Instinct/@Muse/@all posted in #team
+// threads, not via /ai) are adopted by a periodic scan into the same
+// delivery pipeline. A dedicated 5-minute trigger bounds UrlFetch use:
+// at most GROUP_WORK_PER_READ recent rooms, one thread read each, plus
+// route reads only for outstanding deliveries.
+const GROUP_SCAN_HANDLER = 'scanGroupMentions';
+function ensureGroupScanTrigger() {
+  try {
+    if (!groupConfig()) return;
+    const exists = ScriptApp.getProjectTriggers()
+      .some((t) => t.getHandlerFunction() === GROUP_SCAN_HANDLER);
+    if (!exists) ScriptApp.newTrigger(GROUP_SCAN_HANDLER).timeBased().everyMinutes(5).create();
+  } catch { /* trigger setup must not break requests */ }
+}
+export function scanGroupMentions() {
+  try {
+    const lock = LockService.getScriptLock();
+    if (!lock.tryLock(1000)) return { ok: false, adopted: 0 };
+    try {
+      return newGroupHandler(groupDiagnostics('group_read'))('group_scan', {});
+    } finally { lock.releaseLock(); }
+  } catch (err) {
+    console.error('scanGroupMentions failed: ' + errorMessage(err));
+    return { ok: false, adopted: 0 };
+  } finally { flushUrlFetchCountOnExit_(); }
 }
 
 // ---------------------------------------------------------------- HTTP
