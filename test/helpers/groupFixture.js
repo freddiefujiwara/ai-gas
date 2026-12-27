@@ -149,9 +149,11 @@ export function installGroupFixture() {
     if (type === 'conversations.replies' || type === 'conversations.history') {
       if (options.failRead === p.channel) return response({ ok: false, error: 'ratelimited' });
       const all = feeds.get(p.channel) || [];
+      const inWindow = (m) => (!p.oldest || (p.inclusive === 'false' ? m.ts > p.oldest : m.ts >= p.oldest))
+        && (!p.latest || (p.inclusive === 'false' ? m.ts < p.latest : m.ts <= p.latest));
       const list = type === 'conversations.replies'
-        ? all.filter((m) => m.ts === p.ts || m.thread_ts === p.ts)
-        : all.filter((m) => !m.thread_ts).slice().reverse();
+        ? all.filter((m) => (m.ts === p.ts || m.thread_ts === p.ts) && inWindow(m))
+        : all.filter((m) => !m.thread_ts && inWindow(m)).slice().reverse();
       const offset = p.cursor ? Number(p.cursor.replace('page', '')) : 0;
       const limit = options.pageSize || Number(p.limit);
       return response({ ok: true, channel: p.channel, messages: list.slice(offset, offset + limit),

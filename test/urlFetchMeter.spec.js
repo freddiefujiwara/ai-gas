@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import * as Code from '../src/Code.js';
-const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_ } = Code;
+const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, URLFETCH_FLUSH_MIN_PENDING_ } = Code;
 // UrlFetch consumption meter: daily counts in Script Properties
 // under urlfetch_count_YYYY-MM-DD (Pacific Time), read back with
 // action=urlfetch_stats. Fixtures are dummy data only.
@@ -114,7 +114,11 @@ describe('UrlFetch consumption meter', () => {
     expect(props['urlfetch_count_' + today]).toBe('50');
   });
 
-  it('interval-flushes only at 20+ pending; a stats read always flushes', () => {
+  it('flush minimum is 1: interval flush writes even a single pending count', () => {
+    // Regression (2026-12-27): with a minimum of 20, ai-gas recorded
+    // nothing on a quota-exhaustion day because most executions
+    // fetch only a few times.
+    expect(URLFETCH_FLUSH_MIN_PENDING_).toBe(1);
     const today = urlFetchPacificDate_();
     let now = Date.now();
     const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
@@ -122,34 +126,28 @@ describe('UrlFetch consumption meter', () => {
       meteredFetch_('https://example.com/a');
       now += 10000;
       meteredFetch_('https://example.com/b');
-      // 10 seconds elapsed but only 2 pending (< 20): no write,
-      // the counts stay in memory and keep accumulating.
-      expect(props['urlfetch_count_' + today]).toBeUndefined();
+      // 10 seconds elapsed with 1 pending: it flushes before the
+      // second fetch is counted.
+      expect(props['urlfetch_count_' + today]).toBe('1');
       // Reading the stats flushes whatever is pending, any count.
       expect(urlFetchStats_().counts[today]).toBe(2);
       expect(props['urlfetch_count_' + today]).toBe('2');
-      // With 20 pending, the first fetch after 10 seconds flushes.
-      for (let i = 0; i < 20; i += 1) meteredFetch_('https://example.com/');
-      now += 10000;
-      meteredFetch_('https://example.com/c');
-      // The 20 flushed onto the stored 2; the last is still pending.
-      expect(props['urlfetch_count_' + today]).toBe('22');
-      expect(urlFetchStats_().counts[today]).toBe(23);
     } finally {
       nowSpy.mockRestore();
     }
   });
 
-  it('exit flush drops fewer than 20 pending and writes 20 or more', () => {
+  it('exit flush writes even a single pending count', () => {
     const today = urlFetchPacificDate_();
-    for (let i = 0; i < 19; i += 1) meteredFetch_('https://example.com/');
+    // No pending counts: exit flush writes nothing.
     flushUrlFetchCountOnExit_();
-    // Best-effort undercount: no Properties write for a small
-    // execution, and the dropped counts do not reappear later.
     expect(props['urlfetch_count_' + today]).toBeUndefined();
-    expect(urlFetchStats_().counts[today]).toBeUndefined();
-    for (let i = 0; i < 20; i += 1) meteredFetch_('https://example.com/');
+    // One fetch in the whole execution is still recorded.
+    meteredFetch_('https://example.com/');
     expect(props['urlfetch_count_' + today]).toBeUndefined();
+    flushUrlFetchCountOnExit_();
+    expect(props['urlfetch_count_' + today]).toBe('1');
+    for (let i = 0; i < 19; i += 1) meteredFetch_('https://example.com/');
     flushUrlFetchCountOnExit_();
     expect(props['urlfetch_count_' + today]).toBe('20');
   });

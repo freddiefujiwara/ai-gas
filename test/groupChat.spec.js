@@ -248,9 +248,68 @@ describe('slack-direct group mentions', () => {
     expect(f.writes.map((w) => w.channel)).toContain('CDUET');
     expect(f.writes.map((w) => w.channel)).toContain('DINSTINCT');
     expect(f.calls.filter((c) => c.type === 'duet-wake')).toHaveLength(1);
-    // Second scan: dedup by stored record, no re-dispatch.
+    // Immediate second scan is throttled to the 15-minute cadence:
+    // no Slack reads at all, so no UrlFetch is spent.
     const before = f.writes.length;
+    const callsBefore = f.calls.length;
+    expect(scanGroupMentions()).toEqual({ ok: true, adopted: 0, skipped: true });
+    expect(f.writes.length).toBe(before);
+    expect(f.calls.length).toBe(callsBefore);
+    // After the interval, a scan runs again but dedups by stored
+    // record and fetches differentially (oldest = last seen ts),
+    // so the already-adopted mention is not even returned.
+    delete f.settings.GROUP_SCAN_LAST_AT_MS;
     expect(scanGroupMentions().adopted).toBe(0);
     expect(f.writes.length).toBe(before);
+    const scanReads = f.calls.filter((c) => c.type === 'conversations.replies'
+      && c.params.channel === 'CGROUP');
+    expect(scanReads.length).toBeGreaterThanOrEqual(2);
+    expect(scanReads.at(-1).params.oldest > scanReads[0].params.oldest).toBe(true);
+    expect(scanReads.at(-1).params.oldest).toBeTruthy();
+    expect(scanReads.at(-1).params.inclusive).toBe('false');
+  });
+
+  it('scan throttle allows a run 14+ minutes after the last, not before', async () => {
+    const { claimGroupScanSlot_, GROUP_SCAN_INTERVAL_MINUTES, GROUP_SCAN_MIN_INTERVAL_MS }
+      = await import('../src/Code.js');
+    expect(GROUP_SCAN_INTERVAL_MINUTES).toBe(15);
+    expect(claimGroupScanSlot_()).toBe(true);
+    expect(claimGroupScanSlot_()).toBe(false);
+    f.settings.GROUP_SCAN_LAST_AT_MS = String(Date.now() - GROUP_SCAN_MIN_INTERVAL_MS + 1000);
+    expect(claimGroupScanSlot_()).toBe(false);
+    f.settings.GROUP_SCAN_LAST_AT_MS = String(Date.now() - GROUP_SCAN_MIN_INTERVAL_MS - 1000);
+    expect(claimGroupScanSlot_()).toBe(true);
+    // A corrupt stamp does not disable scanning.
+    f.settings.GROUP_SCAN_LAST_AT_MS = 'junk';
+    expect(claimGroupScanSlot_()).toBe(true);
+  });
+
+  it('new scan triggers are created every 15 minutes; existing ones are left alone', async () => {
+    const { ensureGroupScanTrigger } = await import('../src/Code.js');
+    const created = [];
+    let existing = [];
+    const original = globalThis.ScriptApp;
+    globalThis.ScriptApp = {
+      getProjectTriggers: () => existing,
+      newTrigger: (handler) => ({
+        timeBased: () => ({
+          everyMinutes: (minutes) => ({
+            create: () => created.push({ handler, minutes }),
+          }),
+        }),
+      }),
+    };
+    try {
+      ensureGroupScanTrigger();
+      expect(created).toEqual([{ handler: 'scanGroupMentions', minutes: 15 }]);
+      // An existing (possibly old 5-minute) trigger is never deleted
+      // or recreated from code; the timestamp throttle bounds it.
+      existing = [{ getHandlerFunction: () => 'scanGroupMentions' }];
+      ensureGroupScanTrigger();
+      expect(created).toHaveLength(1);
+    } finally {
+      if (original === undefined) delete globalThis.ScriptApp;
+      else globalThis.ScriptApp = original;
+    }
   });
 });
