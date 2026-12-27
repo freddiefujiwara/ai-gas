@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import * as Code from '../src/Code.js';
+import { TEST_JWKS_JSON, mintIdToken } from './jwtTestHelper.js';
 const { meteredFetch_, meteredFetchAll_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, URLFETCH_FLUSH_MIN_PENDING_ } = Code;
 // UrlFetch consumption meter: daily counts in Script Properties
 // under urlfetch_count_YYYY-MM-DD (Pacific Time), read back with
@@ -271,37 +272,33 @@ describe('UrlFetch consumption meter', () => {
     });
     expect(JSON.parse(wrongSession.text).ok).toBe(false);
     // A verifiable owner Google ID token reads them too. The
-    // tokeninfo verification is itself one metered fetch, flushed
-    // by the stats read.
+    // token is verified locally (known kid in GOOGLE_JWKS_JSON),
+    // so the check itself spends no UrlFetch and adds no count.
     props.ALLOWED_EMAIL = 'owner@example.com';
     props.GOOGLE_CLIENT_ID = 'dummy-client';
-    global.UrlFetchApp.fetch = vi.fn(() => ({
-      getResponseCode: () => 200,
-      getContentText: () => JSON.stringify({
-        email: 'owner@example.com', email_verified: 'true', aud: 'dummy-client',
-      }),
-    }));
+    props.GOOGLE_JWKS_JSON = TEST_JWKS_JSON;
+    global.UrlFetchApp.fetch = vi.fn(() => { throw new Error('unexpected UrlFetch'); });
     const byId = Code.doPost({
       parameter: {},
       postData: {
-        contents: JSON.stringify({ action: 'urlfetch_stats', idToken: 'dummy-id-token' }),
+        contents: JSON.stringify({
+          action: 'urlfetch_stats',
+          idToken: mintIdToken({ aud: 'dummy-client' }),
+        }),
       },
     });
     const byIdParsed = JSON.parse(byId.text);
     expect(byIdParsed.ok).toBe(true);
-    expect(byIdParsed.counts['2026-01-01']).toBe(7);
-    expect(byIdParsed.counts[urlFetchPacificDate_()]).toBe(1);
+    expect(byIdParsed.counts).toEqual({ '2026-01-01': 7 });
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
     // A non-owner ID token does not.
-    global.UrlFetchApp.fetch = vi.fn(() => ({
-      getResponseCode: () => 200,
-      getContentText: () => JSON.stringify({
-        email: 'other@example.com', email_verified: 'true', aud: 'dummy-client',
-      }),
-    }));
     const otherId = Code.doPost({
       parameter: {},
       postData: {
-        contents: JSON.stringify({ action: 'urlfetch_stats', idToken: 'dummy-id-token' }),
+        contents: JSON.stringify({
+          action: 'urlfetch_stats',
+          idToken: mintIdToken({ aud: 'dummy-client', email: 'other@example.com' }),
+        }),
       },
     });
     expect(JSON.parse(otherId.text).ok).toBe(false);

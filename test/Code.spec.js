@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as Code from '../src/Code.js';
+import { TEST_JWKS_JSON, mintIdToken, tamperIdToken } from './jwtTestHelper.js';
 
 // All fixtures are dummy data. Never copy real mail content,
 // real addresses of the owner, or real request text into tests.
@@ -721,18 +722,24 @@ describe('retention', () => {
 describe('web sessions (Google sign-in exchange)', () => {
   const { createHash } = require('node:crypto');
   const PAYLOAD = { email: 'owner@example.com', email_verified: 'true', aud: 'dummy-client' };
+  let ID_TOKEN;
 
   beforeEach(() => {
     props.ALLOWED_EMAIL = 'owner@example.com';
     props.GOOGLE_CLIENT_ID = 'dummy-client';
+    props.GOOGLE_JWKS_JSON = TEST_JWKS_JSON;
+    ID_TOKEN = mintIdToken({ aud: 'dummy-client', email_verified: 'true' });
     global.Utilities.computeDigest = (_algo, text) =>
       [...createHash('sha256').update(String(text)).digest()].map((b) => (b > 127 ? b - 256 : b));
     global.Utilities.DigestAlgorithm = { SHA_256: 'SHA_256' };
     global.Utilities.Charset = { UTF_8: 'UTF_8' };
+    // Local JWT verification must not fetch for a known kid: any
+    // non-bridge fetch (the old tokeninfo call) fails the test.
     global.UrlFetchApp = {
-      fetch: vi.fn((url, options) => (url === BRIDGE_URL
-        ? bridgeFetch(url, options)
-        : { getResponseCode: () => 200, getContentText: () => JSON.stringify(PAYLOAD) })),
+      fetch: vi.fn((url, options) => {
+        if (url === BRIDGE_URL) return bridgeFetch(url, options);
+        throw new Error('unexpected UrlFetch: ' + url);
+      }),
     };
   });
 
@@ -755,8 +762,14 @@ describe('web sessions (Google sign-in exchange)', () => {
     expect(Code.isAllowedIdTokenPayload(PAYLOAD)).toBe(false);
   });
 
+  it('fails closed while GOOGLE_CLIENT_ID is unset', () => {
+    delete props.GOOGLE_CLIENT_ID;
+    expect(Code.isAllowedIdTokenPayload(PAYLOAD)).toBe(false);
+    expect(post({ action: 'exchange_session', idToken: ID_TOKEN }).ok).toBe(false);
+  });
+
   it('exchanges a valid ID token for a session that opens the API', () => {
-    const res = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const res = post({ action: 'exchange_session', idToken: ID_TOKEN });
     expect(res.ok).toBe(true);
     expect(typeof res.sessionToken).toBe('string');
     // the session token works in place of the API token
@@ -770,9 +783,11 @@ describe('web sessions (Google sign-in exchange)', () => {
     expect(rows[1][0]).toBe(Code.sha256Hex(res.sessionToken));
   });
 
-  it('rejects the exchange when Google does not verify the token', () => {
-    global.UrlFetchApp.fetch = vi.fn(() => ({ getResponseCode: () => 400, getContentText: () => '{}' }));
+  it('rejects the exchange when the token does not verify locally', () => {
     expect(post({ action: 'exchange_session', idToken: 'bad' }).ok).toBe(false);
+    expect(post({ action: 'exchange_session', idToken: tamperIdToken(ID_TOKEN) }).ok).toBe(false);
+    // The known-kid path spent no UrlFetch at all.
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
   });
 
   it('issues a share link only to a live session and exchanges it for a normal session', () => {
@@ -782,7 +797,7 @@ describe('web sessions (Google sign-in exchange)', () => {
       .toEqual({ ok: false, error: 'unauthorized' });
     expect(props.SHARE_TOKEN_HASH).toBeUndefined();
 
-    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const session = post({ action: 'exchange_session', idToken: ID_TOKEN });
     const issued = post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
     expect(issued.ok).toBe(true);
     expect(typeof issued.shareToken).toBe('string');
@@ -811,7 +826,7 @@ describe('web sessions (Google sign-in exchange)', () => {
       .toEqual({ ok: false, error: 'unauthorized' });
     expect(sheets.sessions).toBeUndefined();
 
-    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const session = post({ action: 'exchange_session', idToken: ID_TOKEN });
     post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
     const sessionRows = sheets.sessions.rows.length;
     expect(post({ action: 'shareLogin', shareToken: 'wrong-share-token' }))
@@ -820,7 +835,7 @@ describe('web sessions (Google sign-in exchange)', () => {
   });
 
   it('invalidates the previous share link on reissue and rejects it after expiry', () => {
-    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const session = post({ action: 'exchange_session', idToken: ID_TOKEN });
     const first = post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
     const second = post({ sessionToken: session.sessionToken, action: 'issueShareLink' });
     expect(second.shareToken).not.toBe(first.shareToken);
@@ -835,7 +850,7 @@ describe('web sessions (Google sign-in exchange)', () => {
 
   it('rejects an unknown or expired session', () => {
     expect(post({ sessionToken: 'no-such-session', action: 'ask', prompt: 'hi' }).ok).toBe(false);
-    const res = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const res = post({ action: 'exchange_session', idToken: ID_TOKEN });
     vi.setSystemTime(new Date(Date.now() + 31 * 24 * 60 * 60 * 1000));
     expect(post({ sessionToken: res.sessionToken, action: 'ask', prompt: 'hi' }).ok).toBe(false);
   });
@@ -848,37 +863,48 @@ describe('web sessions (Google sign-in exchange)', () => {
       global.Logger.log.mockClear();
     }
 
-    it('classifies missing Google credentials, rejected tokens, and upstream unavailability', () => {
+    it('classifies missing Google credentials, rejected tokens, and JWKS unavailability', () => {
       expect(post({ action: 'exchange_session' })).toEqual(unauthorized);
       expectOnlyReason('google_credential_missing');
       expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
 
-      for (const [status, reason] of [
-        [400, 'google_verification_rejected'],
-        [429, 'google_service_unavailable'],
-        [503, 'google_service_unavailable'],
-      ]) {
-        const getContentText = vi.fn(() => 'dummy private response');
-        global.UrlFetchApp.fetch.mockReturnValue({ getResponseCode: () => status, getContentText });
-        expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(unauthorized);
-        expectOnlyReason(reason);
-        expect(getContentText).not.toHaveBeenCalled();
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const rejected = [
+        'bad',
+        tamperIdToken(ID_TOKEN),
+        mintIdToken({ aud: 'another-client' }),
+        mintIdToken({ aud: 'dummy-client', exp: nowSeconds - 3600 }),
+        mintIdToken({ aud: 'dummy-client', iss: 'https://example.com' }),
+      ];
+      for (const idToken of rejected) {
+        expect(post({ action: 'exchange_session', idToken })).toEqual(unauthorized);
+        expectOnlyReason('google_verification_rejected');
       }
+      // Known-kid rejections spend no UrlFetch.
+      expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+
+      // An unknown kid (key rotation) fetches the JWKS once; a
+      // non-200 answer fails closed as service-unavailable.
+      global.UrlFetchApp.fetch.mockReturnValue({
+        getResponseCode: () => 503, getContentText: () => 'dummy private response',
+      });
+      const rotated = mintIdToken({ aud: 'dummy-client' }, { kid: 'unknown-kid' });
+      expect(post({ action: 'exchange_session', idToken: rotated })).toEqual(unauthorized);
+      expectOnlyReason('google_service_unavailable');
+      expect(global.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+      expect(global.UrlFetchApp.fetch.mock.calls[0][0])
+        .toBe('https://www.googleapis.com/oauth2/v3/certs');
     });
 
-    it('logs fixed codes for malformed Google responses and disallowed identities', () => {
-      global.UrlFetchApp.fetch.mockReturnValueOnce({
-        getResponseCode: () => 200, getContentText: () => 'not JSON; contains dummy private text',
-      });
-      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(unauthorized);
-      expectOnlyReason('google_response_unreadable');
-      global.UrlFetchApp.fetch.mockReturnValueOnce({
-        getResponseCode: () => 200,
-        getContentText: () => JSON.stringify({ ...PAYLOAD, email: 'different@example.com' }),
-      });
-      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(unauthorized);
+    it('logs fixed codes for disallowed identities', () => {
+      const other = mintIdToken({ aud: 'dummy-client', email: 'different@example.com' });
+      expect(post({ action: 'exchange_session', idToken: other })).toEqual(unauthorized);
+      expectOnlyReason('google_identity_rejected');
+      const unverified = mintIdToken({ aud: 'dummy-client', email_verified: false });
+      expect(post({ action: 'exchange_session', idToken: unverified })).toEqual(unauthorized);
       expectOnlyReason('google_identity_rejected');
       expect(sheets.sessions).toBeUndefined();
+      expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
     });
 
     it('distinguishes share expiry from an unmatched link or an invalid expiry', () => {
@@ -911,7 +937,7 @@ describe('web sessions (Google sign-in exchange)', () => {
       expect(get({ action: 'list', sessionToken: 'dummy-unknown-session' })).toEqual(unauthorized);
       expectOnlyReason('session_unverified');
 
-      const { sessionToken, expiresAt } = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+      const { sessionToken, expiresAt } = post({ action: 'exchange_session', idToken: ID_TOKEN });
       const liveRow = sheets.sessions.rows[1];
       expect(get({ action: 'list', sessionToken }).ok).toBe(true);
       expect(global.Logger.log).not.toHaveBeenCalled();
@@ -936,7 +962,8 @@ describe('web sessions (Google sign-in exchange)', () => {
       const err = new Error('fixture backend error with dummy private detail');
       const failure = { ok: false, error: err.message };
       global.UrlFetchApp.fetch.mockImplementationOnce(() => { throw err; });
-      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(failure);
+      const rotated = mintIdToken({ aud: 'dummy-client' }, { kid: 'unknown-kid' });
+      expect(post({ action: 'exchange_session', idToken: rotated })).toEqual(failure);
       expectOnlyReason('google_verification_error');
 
       const getScriptProperties = global.PropertiesService.getScriptProperties;
@@ -948,7 +975,7 @@ describe('web sessions (Google sign-in exchange)', () => {
       vi.spyOn(global.SpreadsheetApp, 'openById').mockImplementation(() => { throw err; });
       expect(post({ action: 'groqKey', sessionToken: 'dummy-session-token' })).toEqual(failure);
       expectOnlyReason('session_check_error');
-      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' })).toEqual(failure);
+      expect(post({ action: 'exchange_session', idToken: ID_TOKEN })).toEqual(failure);
       expectOnlyReason('session_issue_error');
     });
 
@@ -960,15 +987,16 @@ describe('web sessions (Google sign-in exchange)', () => {
 
       const err = new Error('fixture fetch failure');
       global.UrlFetchApp.fetch.mockImplementationOnce(() => { throw err; });
-      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' }))
+      const rotated = mintIdToken({ aud: 'dummy-client' }, { kid: 'unknown-kid' });
+      expect(post({ action: 'exchange_session', idToken: rotated }))
         .toEqual({ ok: false, error: err.message });
-      expect(post({ action: 'exchange_session', idToken: 'dummy-id-token' }).ok).toBe(true);
+      expect(post({ action: 'exchange_session', idToken: ID_TOKEN }).ok).toBe(true);
     });
   });
 
   it('hands the Groq API key to a live session, and only to one', () => {
     props.GROQ_API_KEY = 'dummy-groq-key';
-    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const session = post({ action: 'exchange_session', idToken: ID_TOKEN });
     const res = post({ sessionToken: session.sessionToken, action: 'groqKey' });
     expect(res).toEqual({ ok: true, apiKey: 'dummy-groq-key' });
   });
@@ -988,7 +1016,7 @@ describe('web sessions (Google sign-in exchange)', () => {
   });
 
   it('fails the groqKey handout while GROQ_API_KEY is unset', () => {
-    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const session = post({ action: 'exchange_session', idToken: ID_TOKEN });
     const res = post({ sessionToken: session.sessionToken, action: 'groqKey' });
     expect(res.ok).toBe(false);
     expect(res).not.toHaveProperty('apiKey');
@@ -1182,18 +1210,24 @@ describe('rss: Instinct replies only while unread', () => {
 describe('session validation cache', () => {
   const { createHash } = require('node:crypto');
   const PAYLOAD = { email: 'owner@example.com', email_verified: 'true', aud: 'dummy-client' };
+  let ID_TOKEN;
 
   beforeEach(() => {
     props.ALLOWED_EMAIL = 'owner@example.com';
     props.GOOGLE_CLIENT_ID = 'dummy-client';
+    props.GOOGLE_JWKS_JSON = TEST_JWKS_JSON;
+    ID_TOKEN = mintIdToken({ aud: 'dummy-client', email_verified: 'true' });
     global.Utilities.computeDigest = (_algo, text) =>
       [...createHash('sha256').update(String(text)).digest()].map((b) => (b > 127 ? b - 256 : b));
     global.Utilities.DigestAlgorithm = { SHA_256: 'SHA_256' };
     global.Utilities.Charset = { UTF_8: 'UTF_8' };
+    // Local JWT verification must not fetch for a known kid: any
+    // non-bridge fetch (the old tokeninfo call) fails the test.
     global.UrlFetchApp = {
-      fetch: vi.fn((url, options) => (url === BRIDGE_URL
-        ? bridgeFetch(url, options)
-        : { getResponseCode: () => 200, getContentText: () => JSON.stringify(PAYLOAD) })),
+      fetch: vi.fn((url, options) => {
+        if (url === BRIDGE_URL) return bridgeFetch(url, options);
+        throw new Error('unexpected UrlFetch: ' + url);
+      }),
     };
   });
 
@@ -1210,7 +1244,7 @@ describe('session validation cache', () => {
 
   it('reuses a positive validation for a short time instead of re-scanning the sheet', () => {
     statefulCache();
-    const session = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const session = post({ action: 'exchange_session', idToken: ID_TOKEN });
     expect(session.ok).toBe(true);
 
     const sessionSheet = sheets.sessions;
@@ -1231,7 +1265,7 @@ describe('session validation cache', () => {
     // 存在しないセッションは毎回シートで確かめて落とす。
     expect(post({ sessionToken: 'no-such-session', action: 'ask', prompt: 'hi' }).ok).toBe(false);
     expect(post({ sessionToken: 'no-such-session', action: 'ask', prompt: 'hi' }).ok).toBe(false);
-    const res = post({ action: 'exchange_session', idToken: 'dummy-id-token' });
+    const res = post({ action: 'exchange_session', idToken: ID_TOKEN });
     // 期限切れもキャッシュされず、時間を戻しても通らないまま。
     vi.setSystemTime(new Date(Date.now() + 31 * 24 * 60 * 60 * 1000));
     expect(post({ sessionToken: res.sessionToken, action: 'ask', prompt: 'hi' }).ok).toBe(false);

@@ -72,7 +72,7 @@ attachments).
 | POST | `{token, action:"delete_all", kind}` | `{ok, kind, deleted}` (removes every conversation of the kind — `chat` when omitted — for the calling app, beyond the 20-row list cap, with its messages and attachment files; `app` scopes like `list`) |
 | GET | `?token=...&action=result&id=...` | request status, `engine`, `title` + full message history; each message carries `attachments` (imported reply images as `{name, url, fileId}`, empty when none) |
 | GET | `?token=...&action=list` | recent requests with `engine`, `title` and a `preview` (first outgoing line, max 50 chars; no full message bodies) |
-| POST | `{action:"exchange_session", idToken}` | `{ok, sessionToken, expiresAt}` — Google ID token exchange for the web front end; only `ALLOWED_EMAIL` accounts pass |
+| POST | `{action:"exchange_session", idToken}` | `{ok, sessionToken, expiresAt}` — Google ID token exchange for the web front end; the token is verified locally as an RS256 JWT (see Setup); only `ALLOWED_EMAIL` accounts pass |
 | POST | `{action:"issueShareLink", sessionToken}` | `{ok, shareToken, expiresAt}` — issues the magic-link token for the front end's `#share=<token>` URL; a live web session is required, the link lasts 30 days, and reissuing invalidates the previous link |
 | POST | `{action:"shareLogin", shareToken}` | `{ok, sessionToken, expiresAt}` — magic-link sign-in; only the currently issued, unexpired share token passes |
 | GET | `?action=search&token=<API_TOKEN>&q=<text>[&app=][&kind=]` | `{ok, requests}`: conversations whose message text contains q (case-insensitive substring, max 100 chars), newest first, list shape plus `matches` and `snippet` |
@@ -131,6 +131,7 @@ scope or reply images cannot be downloaded from Slack), and
 channel id; reading its thread replies needs the `groups:history`
 user scope on the same token)
 (Muse's mailbox address, required), and optionally `GROQ_MODEL`.
+The ID token is verified locally as an RS256 JWT against Google's published signing keys: the `GOOGLE_JWKS_JSON` script property first, then an embedded public-key snapshot. UrlFetch is spent only when a token arrives with an unknown `kid` (key rotation), to fetch `https://www.googleapis.com/oauth2/v3/certs` once and cache it in `GOOGLE_JWKS_JSON`; if that fetch fails, verification fails closed. There is no tokeninfo call, so sign-in keeps working while the UrlFetch quota is exhausted.
 Magic-link sign-in needs no manual property setup:
 `issueShareLink` stores the issued token's hash and expiry in
 `SHARE_TOKEN_HASH` / `SHARE_TOKEN_EXPIRES`.
