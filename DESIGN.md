@@ -46,7 +46,7 @@
 ## プロパティ一覧（ai-gas）
 
 従来の muse-gas 分: API_TOKEN / RSS_TOKEN / SPREADSHEET_ID / ALLOWED_EMAIL /
-GOOGLE_CLIENT_ID / MUSE_EMAIL
+GOOGLE_CLIENT_ID / MUSE_EMAIL / GOOGLE_JWKS_JSON（ローカルJWT検証の鍵キャッシュ、自動書き込み）
 追加: GROQ_API_KEY / GROQ_MODEL（現行値 openai/gpt-oss-120b）/ GROQ_TOKEN
 
 - GROQ_API_KEY の移行は値をチャット・ログに出さない方法で行う
