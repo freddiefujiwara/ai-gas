@@ -1824,9 +1824,15 @@ const SLACK_FAILURE_CATEGORIES = [
 
 function isUrlFetchQuotaError_(err) {
   const message = String((err && err.message) || err || '');
+  // The quota exception is localized to the account language. The
+  // Japanese wording (seen in production 2026-12-27) is
+  // 「1 日にサービス urlfetch を実行した回数が多すぎます。」, which the
+  // English patterns alone missed, so it logged as a transport error.
   return /service invoked too many times[^.]*urlfetch/i.test(message)
     || /urlfetch[^.]*(quota|limit exceeded|too many)/i.test(message)
-    || /(quota|limit exceeded)[^.]*urlfetch/i.test(message);
+    || /(quota|limit exceeded)[^.]*urlfetch/i.test(message)
+    || (/urlfetch/i.test(message)
+      && /(多すぎ|上限|割り当て|回数)/.test(message));
 }
 
 function logSlackCallFailure_(method, category, status, code) {
