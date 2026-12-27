@@ -357,12 +357,15 @@ const TIME_ZONE = 'Asia/Tokyo';
 // so metering does not add a property write to every fetch.
 // Metering never breaks the caller: every failure is swallowed,
 // and metering itself uses no UrlFetch. It is best-effort and may
-// undercount: an execution that fetches fewer than
-// URLFETCH_FLUSH_MIN_PENDING_ times drops its pending counts at
-// exit instead of paying a Script Properties get+set per
-// execution (20,000 single-fetch executions would otherwise add
-// roughly 40,000 property operations for metering alone), and a
-// flush that cannot take the script lock drops its counts too.
+// still undercount when a flush cannot take the script lock (its
+// counts are dropped), but the exit/interval minimum is 1
+// (2026-12-27: with a minimum of 20, ai-gas showed no recorded
+// counts at all on a day the account-wide UrlFetch quota was
+// exhausted, because most executions fetch only a few times).
+// Every execution that fetched at least once therefore pays one
+// Script Properties get+set at exit; that property cost is the
+// accepted price for a count that can actually be trusted when
+// diagnosing quota exhaustion.
 // Read the counts back with action=urlfetch_stats (owner
 // authentication, or the dedicated URLFETCH_STATS_TOKEN below).
 const URLFETCH_COUNT_PREFIX_ = 'urlfetch_count_';
@@ -372,7 +375,7 @@ const URLFETCH_FLUSH_THRESHOLD_ = 50;
 // when at least this many counts are pending (see the best-effort
 // note above). The 50-pending flush and the flush before a stats
 // read (low frequency) always write, whatever the pending count.
-const URLFETCH_FLUSH_MIN_PENDING_ = 20;
+const URLFETCH_FLUSH_MIN_PENDING_ = 1;
 const URLFETCH_FLUSH_INTERVAL_MS_ = 10000;
 let urlFetchCleanupDate_ = '';
 // Counts accumulate in memory first; Script Properties are written
@@ -402,8 +405,8 @@ function urlFetchPacificDate_(now) {
 // cleanup at most once per execution. Called when the pending
 // total reaches URLFETCH_FLUSH_THRESHOLD_, when a fetch arrives at
 // least URLFETCH_FLUSH_INTERVAL_MS_ after the first pending count
-// (with minPending = URLFETCH_FLUSH_MIN_PENDING_, so a handful of
-// counts is kept in memory instead of written), before
+// (with minPending = URLFETCH_FLUSH_MIN_PENDING_ = 1, so any
+// pending count is written), before
 // urlFetchStats_ reads (no minPending: a stats read is low
 // frequency, so it always flushes), and from
 // flushUrlFetchCountOnExit_ at the exit of the main entry points.
@@ -479,11 +482,10 @@ function flushUrlFetchCount_(minPending) {
   } catch (err) { /* metering must never break the caller */ }
 }
 
-// Entry-point exit flush: write only when at least
-// URLFETCH_FLUSH_MIN_PENDING_ counts are pending; below that, drop
-// them. Best-effort undercount, on purpose: most executions fetch
-// once or twice, and a Properties get+set for each of those would
-// cost about two property operations per fetch metered.
+// Entry-point exit flush: write whenever at least
+// URLFETCH_FLUSH_MIN_PENDING_ (= 1) count is pending, so even a
+// single-fetch execution is recorded. Only a lock-busy flush can
+// still drop counts (see flushUrlFetchCount_).
 function flushUrlFetchCountOnExit_() {
   try {
     if (urlFetchPendingTotal_ >= URLFETCH_FLUSH_MIN_PENDING_) {
@@ -503,8 +505,7 @@ function recordUrlFetch_(count) {
     const now = Date.now();
     if (urlFetchPendingTotal_ > 0 && urlFetchPendingSince_
         && now - urlFetchPendingSince_ >= URLFETCH_FLUSH_INTERVAL_MS_) {
-      // Interval flush, but only once enough counts are pending;
-      // below that they stay in memory and keep accumulating.
+      // Interval flush of whatever is pending (minimum is 1).
       flushUrlFetchCount_(URLFETCH_FLUSH_MIN_PENDING_);
     }
     const today = urlFetchPacificDate_();
@@ -1807,10 +1808,46 @@ function slackRequestError(message, rateLimited) {
   return error;
 }
 
+// Failure classification for slackCall logs. Fixed category words
+// only: the log line carries the (internal, fixed) method name, the
+// category, and the HTTP status / sanitized Slack error code when
+// there is one. It never carries the token, the request params, the
+// response body, or the raw exception message (any of which could
+// embed secrets or message text). This is what lets a quota
+// exhaustion day be told apart from Slack-side rate limiting or a
+// plain transport failure after the fact (2026-12-27: every
+// failure collapsed into 'Slack request failed').
+const SLACK_FAILURE_CATEGORIES = [
+  'urlfetch_quota_exceeded', 'slack_rate_limited', 'slack_http_error',
+  'slack_api_error', 'slack_invalid_response', 'slack_transport_error',
+];
+
+function isUrlFetchQuotaError_(err) {
+  const message = String((err && err.message) || err || '');
+  return /service invoked too many times[^.]*urlfetch/i.test(message)
+    || /urlfetch[^.]*(quota|limit exceeded|too many)/i.test(message)
+    || /(quota|limit exceeded)[^.]*urlfetch/i.test(message);
+}
+
+function logSlackCallFailure_(method, category, status, code) {
+  if (!SLACK_FAILURE_CATEGORIES.includes(category)) return;
+  const safeMethod = /^[a-z]+\.[a-zA-Z]+$/.test(String(method || '')) ? method : 'unknown';
+  const safeCode = /^[a-z0-9_]{1,64}$/.test(String(code || '')) ? code : '';
+  try {
+    Logger.log({
+      message: 'ai_slack_call_failed ' + safeMethod + ' ' + category
+        + (status ? ' status=' + status : '') + (safeCode ? ' code=' + safeCode : ''),
+      method: safeMethod, category,
+      ...(status ? { status } : {}), ...(safeCode ? { code: safeCode } : {}),
+    });
+  } catch { /* logging must not affect the request */ }
+}
+
 function slackCall(method, params) {
   const token = slackToken();
   let result;
   let status;
+  let stage = 'fetch';
   try {
     const response = meteredFetch_(SLACK_API_BASE + method, {
       method: 'post',
@@ -1821,13 +1858,23 @@ function slackCall(method, params) {
     });
     status = response.getResponseCode();
     if (status !== 200) throw new Error();
+    stage = 'parse';
     result = JSON.parse(response.getContentText());
-  } catch {
+  } catch (err) {
     // Do not show the token or the remote response in the logs.
-    throw slackRequestError('Slack request failed', status === 429);
+    const category = isUrlFetchQuotaError_(err)
+      ? 'urlfetch_quota_exceeded'
+      : status === 429 ? 'slack_rate_limited'
+        : stage === 'parse' ? 'slack_invalid_response'
+          : status ? 'slack_http_error' : 'slack_transport_error';
+    logSlackCallFailure_(method, category, status, '');
+    throw slackRequestError('Slack request failed',
+      status === 429 || category === 'urlfetch_quota_exceeded');
   }
   if (!result || result.ok !== true) {
     const code = result && typeof result.error === 'string' ? result.error : 'unknown';
+    logSlackCallFailure_(method,
+      code === 'ratelimited' ? 'slack_rate_limited' : 'slack_api_error', status, code);
     throw slackRequestError('Slack request failed: ' + code, code === 'ratelimited');
   }
   return result;
@@ -3211,23 +3258,64 @@ function doGroupAction(args) {
 
 // Slack-direct group mentions (@Duet/@Instinct/@Muse/@all posted in #team
 // threads, not via /ai) are adopted by a periodic scan into the same
-// delivery pipeline. A dedicated 5-minute trigger bounds UrlFetch use:
-// at most GROUP_WORK_PER_READ recent rooms, one thread read each, plus
-// route reads only for outstanding deliveries.
+// delivery pipeline. The scan runs at most once per
+// GROUP_SCAN_INTERVAL_MINUTES (15) minutes: each run costs at least
+// one conversations.info plus one thread read per recent room (up
+// to GROUP_WORK_PER_READ), plus route reads for outstanding
+// deliveries, so the old 5-minute cadence was a steady UrlFetch
+// drain even with no new mentions (2026-12-27 quota exhaustion).
+// New triggers are created at 15 minutes. A trigger created earlier
+// at 5 minutes cannot be inspected or retimed from code (the
+// Trigger API exposes no interval), and this code deliberately does
+// not delete/recreate project triggers; instead the last-scan
+// timestamp in Script Properties throttles actual scans to the
+// 15-minute cadence whatever the trigger interval is. The throttle
+// threshold is one minute short of the interval so a genuine
+// 15-minute trigger is not skipped to 30 minutes by clock jitter.
+// To also stop the empty 5-minute wake-ups, delete the
+// scanGroupMentions trigger in the Apps Script editor (Triggers
+// page) and let ensureGroupScanTrigger recreate it at 15 minutes,
+// or edit its interval there.
 const GROUP_SCAN_HANDLER = 'scanGroupMentions';
+const GROUP_SCAN_INTERVAL_MINUTES = 15;
+const GROUP_SCAN_MIN_INTERVAL_MS = (GROUP_SCAN_INTERVAL_MINUTES - 1) * 60 * 1000;
+const GROUP_SCAN_LAST_AT_PROPERTY = 'GROUP_SCAN_LAST_AT_MS';
 function ensureGroupScanTrigger() {
   try {
     if (!groupConfig()) return;
     const exists = ScriptApp.getProjectTriggers()
       .some((t) => t.getHandlerFunction() === GROUP_SCAN_HANDLER);
-    if (!exists) ScriptApp.newTrigger(GROUP_SCAN_HANDLER).timeBased().everyMinutes(5).create();
+    if (!exists) {
+      ScriptApp.newTrigger(GROUP_SCAN_HANDLER).timeBased()
+        .everyMinutes(GROUP_SCAN_INTERVAL_MINUTES).create();
+    }
   } catch { /* trigger setup must not break requests */ }
+}
+// True (and stamps the attempt) when a scan may run now. The stamp
+// is written before scanning, so a failing scan (Slack down, quota
+// exhausted) also waits the full interval instead of retrying on
+// every trigger wake-up.
+function claimGroupScanSlot_() {
+  try {
+    const nowMs = Date.now();
+    const last = Number(getProp(GROUP_SCAN_LAST_AT_PROPERTY));
+    if (Number.isFinite(last) && last > 0 && nowMs - last < GROUP_SCAN_MIN_INTERVAL_MS) {
+      return false;
+    }
+    setProp(GROUP_SCAN_LAST_AT_PROPERTY, String(nowMs));
+    return true;
+  } catch {
+    // Properties unavailable: fall back to the trigger cadence
+    // rather than silently disabling mention adoption.
+    return true;
+  }
 }
 export function scanGroupMentions() {
   try {
     const lock = LockService.getScriptLock();
     if (!lock.tryLock(1000)) return { ok: false, adopted: 0 };
     try {
+      if (!claimGroupScanSlot_()) return { ok: true, adopted: 0, skipped: true };
       return newGroupHandler(groupDiagnostics('group_read'))('group_scan', {});
     } finally { lock.releaseLock(); }
   } catch (err) {
@@ -3390,4 +3478,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isOwnerAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_ };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isOwnerAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, URLFETCH_FLUSH_MIN_PENDING_, GROUP_SCAN_INTERVAL_MINUTES, GROUP_SCAN_MIN_INTERVAL_MS, GROUP_SCAN_LAST_AT_PROPERTY, ensureGroupScanTrigger, claimGroupScanSlot_, isUrlFetchQuotaError_ };

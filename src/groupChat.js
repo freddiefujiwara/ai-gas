@@ -113,8 +113,13 @@ export function createGroupChat(deps) {
     return groupCursor(cursor);
   }
 
-  function replyPage(channel, root, cursor, limit = GROUP_PAGE_SIZE) {
-    const result = call('conversations.replies', { channel, ts: root, limit: String(limit), ...(cursor ? { cursor } : {}) });
+  function replyPage(channel, root, cursor, limit = GROUP_PAGE_SIZE, oldest = '') {
+    const result = call('conversations.replies', {
+      channel, ts: root, limit: String(limit),
+      ...(cursor ? { cursor } : {}),
+      // Differential read: only messages after the watermark.
+      ...(oldest ? { oldest, inclusive: 'false' } : {}),
+    });
     if ((result.channel != null && result.channel !== channel) || !Array.isArray(result.messages)) {
       throw new Error('Slack thread could not be verified');
     }
@@ -382,7 +387,23 @@ export function createGroupChat(deps) {
       try {
         const rows = load('groupRows', room.id);
         const known = new Set(rows.filter((r) => r.ts).map((r) => r.ts));
-        const page = replyPage(room.channel, room.ts, '');
+        // Differential fetch: ask Slack only for messages after the
+        // newest ts a previous scan already saw (room.scanTs), so a
+        // quiet thread returns an empty page instead of its whole
+        // history every run. A room with no watermark yet (first
+        // scan, or first scan after this change) reads from the
+        // start of the 48-hour adoption window, exactly the range
+        // the old full-page scan could adopt from -- starting from
+        // the newest known message instead could skip a Slack-direct
+        // mention posted just before a newer /ai message. The fetch
+        // count per room is unchanged (one call), but a thread
+        // longer than one page now advances page by page across
+        // scans instead of re-reading page one and missing newer
+        // posts.
+        const windowStart = ((at - GROUP_REPLY_WINDOW_MS) / 1000).toFixed(6);
+        const watermark = GROUP_TS.test(room.scanTs || '') ? room.scanTs : windowStart;
+        const oldest = watermark > windowStart ? watermark : windowStart;
+        const page = replyPage(room.channel, room.ts, '', GROUP_PAGE_SIZE, oldest);
         for (const m of page.messages) {
           if (!groupSlackMessage(m, room.channel, room.ts) || m.user !== owner() || known.has(m.ts)) continue;
           const raw = String(m.text || '');
@@ -403,6 +424,17 @@ export function createGroupChat(deps) {
           save(message);
           dispatch(room, message, text, settings, id);
           adopted++;
+        }
+        // Advance the watermark past everything this page showed,
+        // adopted or not, so the next scan is differential. Saved
+        // on the root record without touching updatedAt (the room's
+        // 48-hour scan eligibility must not extend itself).
+        const seenMax = page.messages
+          .map((m) => m && m.ts).filter((ts) => GROUP_TS.test(ts || ''))
+          .sort().pop();
+        if (seenMax && seenMax !== room.scanTs) {
+          room.scanTs = seenMax;
+          save(room);
         }
         // Relay any replies to adopted/managed deliveries too.
         const rows2 = load('groupRows', room.id);

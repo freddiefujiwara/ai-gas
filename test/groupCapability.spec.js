@@ -55,15 +55,21 @@ describe('group capability caching', () => {
     expect(infoCalls()).toBe(0); // intercepted before the fixture records it
     expect(f.cache.get(capabilityKey())).toBe('0');
     expect(f.cacheTtls.get(capabilityKey())).toBe(60);
-    expect(log.mock.calls.map(([entry]) => entry)).toEqual([{
-      message: 'ai_group_diagnostic list capability_group upstream_rate_limited',
-      action: 'list', stage: 'capability_group', outcome: 'upstream_rate_limited',
-    }]);
+    // One slackCall classification log plus the group diagnostic.
+    expect(log.mock.calls.map(([entry]) => entry)).toEqual([
+      expect.objectContaining({
+        method: 'conversations.info', category: 'slack_rate_limited', status: 429,
+      }),
+      {
+        message: 'ai_group_diagnostic list capability_group upstream_rate_limited',
+        action: 'list', stage: 'capability_group', outcome: 'upstream_rate_limited',
+      },
+    ]);
     // While the negative entry lives, lists neither call Slack nor log again.
     const fetches = UrlFetchApp.fetch.mock.calls.length;
     expect(list().capabilities).toEqual({ duet: true, groupChat: true });
     expect(UrlFetchApp.fetch.mock.calls.length).toBe(fetches);
-    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(2);
     expect(JSON.stringify(log.mock.calls)).not.toMatch(/private|CGROUP|dummy|token/i);
   });
 

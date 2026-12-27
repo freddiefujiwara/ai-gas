@@ -10,7 +10,11 @@ const api = (action, fields = {}, method) => fixture.api({ action, groupId, ...f
 const create = () => api('group_create', { clientGroupId: groupId, title: 'synthetic private title' });
 const send = () => api('group_send', { clientMessageId: messageId, text: message });
 const event = (action, stage, outcome) => ({ message: 'ai_group_diagnostic ' + action + ' ' + stage + ' ' + outcome, action, stage, outcome });
-const witnessed = () => log.mock.calls.map(([entry]) => entry);
+// Group diagnostics only; slackCall failure classification logs
+// (ai_slack_call_failed ...) are asserted in slackCallFailure.spec.js.
+const witnessed = () => log.mock.calls.map(([entry]) => entry)
+  .filter((entry) => entry && String(entry.message || '').startsWith('ai_group_diagnostic '));
+const allLogs = () => log.mock.calls.map(([entry]) => entry);
 const response = (status, body) => ({
   getResponseCode: () => status,
   getContentText: () => JSON.stringify(body),
@@ -93,7 +97,7 @@ describe('group diagnostics over Apps Script HTTP', () => {
       event('group_send', 'recipient_dispatch', 'upstream_rate_limited'),
       event('group_send', 'recipient_dispatch', 'submission_unconfirmed'),
     ]);
-    expect(JSON.stringify(witnessed())).not.toMatch(/synthetic|private|CGROUP|DINSTINCT|dummy|https|token|diagnostic-message/i);
+    expect(JSON.stringify(allLogs())).not.toMatch(/synthetic|private|CGROUP|DINSTINCT|dummy|https|token|diagnostic-message/i);
   });
 
   it('deduplicates repeated recipient failures within one request', () => {
