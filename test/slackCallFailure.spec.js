@@ -76,6 +76,25 @@ describe('slackCall failure classification', () => {
     expect(isUrlFetchQuotaError_(null)).toBe(false);
   });
 
+  it('recognizes the localized (Japanese) quota message seen in production', () => {
+    // 2026-12-27: this wording logged as slack_transport_error.
+    expect(isUrlFetchQuotaError_(
+      new Error('1 日にサービス urlfetch を実行した回数が多すぎます。'))).toBe(true);
+    expect(isUrlFetchQuotaError_(
+      new Error('サービス urlfetch の上限を超えました'))).toBe(true);
+    // A Japanese quota message for another service is not urlfetch.
+    expect(isUrlFetchQuotaError_(
+      new Error('1 日にサービス gmail を実行した回数が多すぎます。'))).toBe(false);
+    const error = failWith(() => {
+      throw new Error('1 日にサービス urlfetch を実行した回数が多すぎます。');
+    });
+    expect(error.message).toBe('Slack request failed');
+    expect(logs).toEqual([expect.objectContaining({
+      method: 'conversations.history', category: 'urlfetch_quota_exceeded',
+    })]);
+    expect(JSON.stringify(logs)).not.toContain('多すぎます');
+  });
+
   it('logs slack_rate_limited for HTTP 429 and for a ratelimited API error', () => {
     failWith(() => response(429, 'slow down xoxp-dummy-secret'));
     expect(logs).toEqual([expect.objectContaining({
