@@ -533,6 +533,126 @@ function meteredFetchAll_(requests) {
   return UrlFetchApp.fetchAll(requests);
 }
 
+
+// ---------------------------------------------------------------- warning
+// Daily UrlFetch consumption warning (50/70/85% of the 20,000/day
+// account-wide limit). The evaluator is deliberately fetch-free:
+// a collector outside GAS (ze) reads each GAS's urlfetch_stats and
+// posts the snapshot here, so monitoring itself consumes no
+// UrlFetch. Missing/failed entries are never treated as zero: the
+// total is then a lower bound and the missing names are reported.
+// Metering is best-effort (a lock-busy flush drops counts), so the
+// total may undercount even when every entry was collected; that
+// is stated in every result instead of presenting an exact total.
+const URLFETCH_DAILY_LIMIT_ = 20000;
+const URLFETCH_WARNING_THRESHOLDS_ = [50, 70, 85];
+const URLFETCH_WARNING_PREFIX_ = 'urlfetch_warning_';
+
+function evaluateUrlFetchWarning_(input) {
+  const source = input && typeof input === 'object' ? input : {};
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(source.date || '')
+    ? source.date
+    : urlFetchPacificDate_(source.now ? new Date(source.now) : undefined);
+  const entries = Array.isArray(source.entries) ? source.entries : [];
+  const validByName = {};
+  const seenNames = {};
+  const duplicates = [];
+  entries.forEach((entry) => {
+    const name = entry && typeof entry.name === 'string' && entry.name.trim()
+      ? entry.name.trim() : '(unknown)';
+    if (seenNames[name] && duplicates.indexOf(name) === -1) duplicates.push(name);
+    seenNames[name] = true;
+    const count = entry ? Number(entry.count) : NaN;
+    const usable = entry && !entry.error && entry.count !== null
+      && entry.count !== undefined && entry.count !== ''
+      && Number.isFinite(count) && count >= 0;
+    if (!usable) return;
+    // A duplicated snapshot entry counts once, at its largest
+    // observed value (counts only grow within a Pacific day).
+    if (validByName[name] === undefined || count > validByName[name]) {
+      validByName[name] = count;
+    }
+  });
+  const names = Object.keys(seenNames).sort();
+  const missing = names.filter((name) => validByName[name] === undefined);
+  const counted = names
+    .filter((name) => validByName[name] !== undefined)
+    .map((name) => ({ name, count: validByName[name] }))
+    .sort((a, b) => b.count - a.count || (a.name < b.name ? -1 : 1));
+  const total = counted.reduce((sum, entry) => sum + entry.count, 0);
+  const crossed = URLFETCH_WARNING_THRESHOLDS_
+    .filter((pct) => total >= (URLFETCH_DAILY_LIMIT_ * pct) / 100);
+  const already = (Array.isArray(source.alreadyWarned) ? source.alreadyWarned : [])
+    .map((value) => Number(value));
+  return {
+    date,
+    limit: URLFETCH_DAILY_LIMIT_,
+    total,
+    percentOfLimit: Math.round((total / URLFETCH_DAILY_LIMIT_) * 1000) / 10,
+    isLowerBound: missing.length > 0,
+    mayUndercount: true,
+    entries: counted,
+    missing,
+    duplicates,
+    thresholdsCrossed: crossed,
+    newWarnings: crossed.filter((pct) => already.indexOf(pct) === -1),
+  };
+}
+
+// Claims each crossed threshold once per Pacific date, in Script
+// Properties (no UrlFetch). Returns only the thresholds claimed by
+// this call, so a repeated snapshot never re-warns. If the script
+// lock cannot be taken, nothing is claimed and a later snapshot
+// retries, rather than risking a duplicate warning.
+function claimUrlFetchWarnings_(evaluation) {
+  const crossed = evaluation && Array.isArray(evaluation.thresholdsCrossed)
+    ? evaluation.thresholdsCrossed : [];
+  if (!crossed.length) return [];
+  let lock = null;
+  let lockAcquired = false;
+  if (typeof LockService !== 'undefined' && LockService
+      && typeof LockService.getScriptLock === 'function') {
+    try { lock = LockService.getScriptLock(); } catch (err) { return []; }
+  }
+  if (lock && typeof lock.tryLock === 'function') {
+    let acquired = false;
+    try { acquired = lock.tryLock(500); } catch (err) { acquired = false; }
+    if (!acquired) return [];
+    lockAcquired = true;
+  }
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const claimed = [];
+    crossed.forEach((pct) => {
+      const key = URLFETCH_WARNING_PREFIX_ + evaluation.date + '_' + pct;
+      if (!props.getProperty(key)) {
+        props.setProperty(key, new Date().toISOString());
+        claimed.push(pct);
+      }
+    });
+    const cutoff = new Date(evaluation.date + 'T00:00:00Z');
+    cutoff.setUTCDate(cutoff.getUTCDate() - (URLFETCH_COUNT_KEEP_DAYS_ - 1));
+    const cutoffKey = URLFETCH_WARNING_PREFIX_ + cutoff.toISOString().slice(0, 10);
+    const all = props.getProperties ? props.getProperties() : {};
+    Object.keys(all || {}).forEach((k) => {
+      if (/^urlfetch_warning_\d{4}-\d{2}-\d{2}_\d+$/.test(k) && k < cutoffKey) {
+        try { props.deleteProperty(k); } catch (err) { /* ignore */ }
+      }
+    });
+    return claimed;
+  } finally {
+    if (lockAcquired) {
+      try { lock.releaseLock(); } catch (err) { /* ignore */ }
+    }
+  }
+}
+
+function doUrlFetchWarningEvaluate_(body) {
+  const evaluation = evaluateUrlFetchWarning_(body);
+  const claimed = claimUrlFetchWarnings_(evaluation);
+  return { ok: true, ...evaluation, newWarnings: claimed };
+}
+
 function urlFetchStats_() {
   flushUrlFetchCount_();
   const counts = {};
@@ -3670,6 +3790,10 @@ function doPost_(e) {
         if (!isUrlFetchStatsAuthorized(body)) return fail(new Error('unauthorized'));
         return jsonOut(urlFetchStats_());
       }
+      if (body.action === 'urlfetch_warning_evaluate') {
+        if (!isUrlFetchStatsAuthorized(body)) return fail(new Error('unauthorized'));
+        return jsonOut(doUrlFetchWarningEvaluate_(body));
+      }
       if (!isAuthenticated(body)) return fail(new Error('unauthorized'));
       if (body.action === 'ask') return jsonOut(doAsk(body.prompt, body.engine, body.model, body.kind, body.attachments, body.app));
       if (body.action === 'upload') return jsonOut(doUpload(body.name, body.contentType, body.dataBase64));
@@ -3732,4 +3856,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isOwnerAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, URLFETCH_FLUSH_MIN_PENDING_, GROUP_SCAN_INTERVAL_MINUTES, GROUP_SCAN_MIN_INTERVAL_MS, GROUP_SCAN_LAST_AT_PROPERTY, ensureGroupScanTrigger, claimGroupScanSlot_, isUrlFetchQuotaError_ };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isOwnerAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, URLFETCH_FLUSH_MIN_PENDING_, GROUP_SCAN_INTERVAL_MINUTES, GROUP_SCAN_MIN_INTERVAL_MS, GROUP_SCAN_LAST_AT_PROPERTY, ensureGroupScanTrigger, claimGroupScanSlot_, isUrlFetchQuotaError_, evaluateUrlFetchWarning_, claimUrlFetchWarnings_, doUrlFetchWarningEvaluate_, URLFETCH_DAILY_LIMIT_, URLFETCH_WARNING_THRESHOLDS_ };
