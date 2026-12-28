@@ -336,3 +336,109 @@ describe('UrlFetch consumption meter', () => {
   });
 
 });
+
+describe('UrlFetch consumption warning (50/70/85%)', () => {
+  beforeEach(() => { flushUrlFetchCount_(); installGlobals(); });
+  const ev = (entries, extra = {}) => Code.evaluateUrlFetchWarning_(
+    { date: '2026-01-02', entries, ...extra });
+
+  it('crosses thresholds exactly at 10,000 / 14,000 / 17,000', () => {
+    expect(Code.URLFETCH_DAILY_LIMIT_).toBe(20000);
+    expect(Code.URLFETCH_WARNING_THRESHOLDS_).toEqual([50, 70, 85]);
+    expect(ev([{ name: 'a-gas', count: 9999 }]).thresholdsCrossed).toEqual([]);
+    expect(ev([{ name: 'a-gas', count: 10000 }]).thresholdsCrossed).toEqual([50]);
+    expect(ev([{ name: 'a-gas', count: 13999 }]).thresholdsCrossed).toEqual([50]);
+    expect(ev([{ name: 'a-gas', count: 14000 }]).thresholdsCrossed).toEqual([50, 70]);
+    expect(ev([{ name: 'a-gas', count: 16999 }]).thresholdsCrossed).toEqual([50, 70]);
+    const top = ev([{ name: 'a-gas', count: 12000 }, { name: 'b-gas', count: 5000 }]);
+    expect(top.total).toBe(17000);
+    expect(top.percentOfLimit).toBe(85);
+    expect(top.thresholdsCrossed).toEqual([50, 70, 85]);
+    expect(top.entries.map((e) => e.name)).toEqual(['a-gas', 'b-gas']);
+  });
+
+  it('never treats missing or failed entries as zero', () => {
+    const result = ev([
+      { name: 'a-gas', count: 5060 },
+      { name: 'social-gas', count: null, error: 'unauthorized' },
+      { name: 'broken-gas', count: 'not-a-number' },
+      { name: 'negative-gas', count: -1 },
+    ]);
+    expect(result.total).toBe(5060);
+    expect(result.isLowerBound).toBe(true);
+    expect(result.mayUndercount).toBe(true);
+    expect(result.missing).toEqual(['broken-gas', 'negative-gas', 'social-gas']);
+    // A recorded zero is data, not missing.
+    const zero = ev([{ name: 'a-gas', count: 0 }]);
+    expect(zero.missing).toEqual([]);
+    expect(zero.isLowerBound).toBe(false);
+  });
+
+  it('counts a duplicated entry once, at its largest value', () => {
+    const result = ev([
+      { name: 'a-gas', count: 9000 },
+      { name: 'a-gas', count: 10000 },
+      { name: 'a-gas', count: null, error: 'timeout' },
+    ]);
+    expect(result.total).toBe(10000);
+    expect(result.duplicates).toEqual(['a-gas']);
+    expect(result.missing).toEqual([]);
+  });
+
+  it('uses the Pacific date, switching at Pacific midnight', () => {
+    // 2026-01-02T07:59Z is 2026-01-01 23:59 PST; 08:00Z is Jan 2 PST.
+    expect(Code.evaluateUrlFetchWarning_(
+      { now: '2026-01-02T07:59:00Z', entries: [] }).date).toBe('2026-01-01');
+    expect(Code.evaluateUrlFetchWarning_(
+      { now: '2026-01-02T08:00:00Z', entries: [] }).date).toBe('2026-01-02');
+  });
+
+  it('claims each threshold once per Pacific date', () => {
+    const first = Code.doUrlFetchWarningEvaluate_(
+      { date: '2026-01-02', entries: [{ name: 'a-gas', count: 15000 }] });
+    expect(first.newWarnings).toEqual([50, 70]);
+    const repeat = Code.doUrlFetchWarningEvaluate_(
+      { date: '2026-01-02', entries: [{ name: 'a-gas', count: 15000 }] });
+    expect(repeat.thresholdsCrossed).toEqual([50, 70]);
+    expect(repeat.newWarnings).toEqual([]);
+    const higher = Code.doUrlFetchWarningEvaluate_(
+      { date: '2026-01-02', entries: [{ name: 'a-gas', count: 17000 }] });
+    expect(higher.newWarnings).toEqual([85]);
+    const nextDay = Code.doUrlFetchWarningEvaluate_(
+      { date: '2026-01-03', entries: [{ name: 'a-gas', count: 10000 }] });
+    expect(nextDay.newWarnings).toEqual([50]);
+    // Pure evaluation honours an explicit already-warned list too.
+    expect(ev([{ name: 'a-gas', count: 15000 }], { alreadyWarned: [50] })
+      .newWarnings).toEqual([70]);
+  });
+
+  it('evaluates over POST behind the stats token, consuming no UrlFetch', () => {
+    props.URLFETCH_STATS_TOKEN = 'dummy-stats-token';
+    const denied = Code.doPost({
+      parameter: {},
+      postData: { contents: JSON.stringify({
+        action: 'urlfetch_warning_evaluate', token: 'wrong',
+        date: '2026-01-02', entries: [{ name: 'a-gas', count: 10000 }],
+      }) },
+    });
+    expect(JSON.parse(denied.text).ok).toBe(false);
+    const got = Code.doPost({
+      parameter: {},
+      postData: { contents: JSON.stringify({
+        action: 'urlfetch_warning_evaluate', token: 'dummy-stats-token',
+        date: '2026-01-02',
+        entries: [
+          { name: 'a-gas', count: 10000 },
+          { name: 'social-gas', count: null, error: 'unauthorized' },
+        ],
+      }) },
+    });
+    const body = JSON.parse(got.text);
+    expect(body.ok).toBe(true);
+    expect(body.newWarnings).toEqual([50]);
+    expect(body.isLowerBound).toBe(true);
+    expect(body.missing).toEqual(['social-gas']);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+    expect(global.UrlFetchApp.fetchAll).not.toHaveBeenCalled();
+  });
+});
