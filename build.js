@@ -3,7 +3,7 @@ const path = require("path");
 
 // Code.js imports this dependency in Node. Apps Script instead loads
 // one classic script, so inline the module before the entry file.
-const INLINED_IMPORT = /^import[ \t]+\{[^}]*\}[ \t]+from[ \t]+'\.\/(conversationReadModel|groupChat)\.js';[ \t]*$/gm;
+const INLINED_IMPORT = /^import[ \t]+\{[^}]*\}[ \t]+from[ \t]+'\.\/(conversationReadModel|groupChat|zeGroup)\.js';[ \t]*$/gm;
 
 // Apps Script's V8 runtime rejects logical assignment (||=, &&=, ??=)
 // even though Node accepts it, so the generated Code.gs must not contain

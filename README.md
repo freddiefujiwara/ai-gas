@@ -233,3 +233,16 @@ unconfirmed. Logs are deduplicated within each request and contain no
 message bodies, provider responses, credentials, or identifiers.
 If the production web app's execution logs are not visible, Cloud project
 and log access must be configured separately; this change grants no access.
+
+## ze group store (task 05, flag off by default)
+
+The GAS side of the ze canonical group store lives in `src/zeGroup.js`
+with the contract in [ZE_GROUP.md](ZE_GROUP.md): HMAC-signed
+watch/final/messages/delivery callbacks with metadata-only replies, a
+signed ze→GAS metadata callback, short-lived per-room browser viewer
+tokens for reading from ze, and Drive backup/restore of the ze ledger.
+It is inert until `ZE_GROUP_ENABLED=true` and `ZE_GROUP_ROOMS` names a
+room; switching the flag off is the rollback to the Slack-only path
+above. The UrlFetch warning evaluator also rejects nonexistent dates
+(such as `2026-12-32`) by falling back to the Pacific date, so a bad
+snapshot date can no longer claim and lose a threshold warning.

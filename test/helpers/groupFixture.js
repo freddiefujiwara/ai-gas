@@ -1,5 +1,5 @@
 // Fake Apps Script boundaries for the group HTTP integration. No live I/O.
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { doGet, doPost, issueSession } from '../../src/Code.js';
 
 export function installGroupFixture() {
@@ -90,16 +90,38 @@ export function installGroupFixture() {
     getUuid: () => 'fake-0000-0000-0000-00000000000' + (++uuid),
     formatDate: (d) => d.toISOString().slice(0, 10),
     computeDigest: (_, input) => [...createHash('sha256').update(input).digest()],
+    computeHmacSha256Signature: (input, secret) => [...createHmac('sha256', secret).update(input).digest()],
+    base64EncodeWebSafe: (input) => Buffer.from(String(input), 'utf8').toString('base64url'),
     DigestAlgorithm: { SHA_256: 'sha256' },
     Charset: { UTF_8: 'utf8' },
   });
 
   function folder(children = {}) {
+    const driveFiles = [];
     return {
       ...children,
+      driveFiles,
       getFoldersByName: (name) => ({
         hasNext: () => Boolean(children[name]), next: () => children[name],
       }),
+      createFolder: (name) => (children[name] = folder()),
+      createFile: (name, content, mime) => {
+        const file = {
+          id: 'drive-file-' + (++uuid), name, content, mime, trashed: false,
+          getId() { return this.id; },
+          getName() { return this.name; },
+          getBlob() { return { getDataAsString: () => this.content }; },
+          setTrashed(v) { this.trashed = v; },
+          setContent(v) { this.content = v; },
+        };
+        driveFiles.push(file);
+        return file;
+      },
+      getFiles: () => {
+        const list = driveFiles.filter((f) => !f.trashed);
+        let i = 0;
+        return { hasNext: () => i < list.length, next: () => list[i++] };
+      },
     };
   }
   const dest = folder({ getId: () => 'attachment-folder' });
@@ -107,6 +129,7 @@ export function installGroupFixture() {
   stub('DriveApp', {
     getRootFolder: () => folders,
     getFoldersByName: (name) => folders.getFoldersByName(name),
+    createFolder: (name) => folders.createFolder(name),
     getFileById: (id) => {
       if (!files.has(id)) throw new Error('file unavailable');
       return {
@@ -128,6 +151,11 @@ export function installGroupFixture() {
     if (url === settings.GMAIL_GAS_URL) {
       calls.push({ type: 'muse-wake', body: JSON.parse(init.payload) });
       return response({ ok: true, sent: true, mode: 'live' });
+    }
+    if (options.zeFetch && url.startsWith('https://ze.example.test')) {
+      calls.push({ type: 'ze', url, init });
+      const r = options.zeFetch(url, init);
+      return response(r.body, r.status || 200);
     }
     if (url === 'https://mcp.slack.com/mcp') {
       const { channel_id, message, thread_ts } = JSON.parse(init.payload).params.arguments;
@@ -168,7 +196,7 @@ export function installGroupFixture() {
     : doPost({ postData: { contents: JSON.stringify({ sessionToken, ...body }) } })).text);
 
   return {
-    api, sessionToken, settings, channels, feeds, writes, calls, files, sheets, cache, cacheTtls, options,
+    api, sessionToken, settings, channels, feeds, writes, calls, files, sheets, cache, cacheTtls, options, folders,
     addReply: (channel, thread, text, user, extra = {}) =>
       feeds.get(channel).push({ ts: timestamp(), thread_ts: thread, text, user, ...extra }),
     clearCollectDebounce() {

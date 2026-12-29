@@ -393,6 +393,15 @@ describe('UrlFetch consumption warning (50/70/85%)', () => {
       { now: '2026-01-02T08:00:00Z', entries: [] }).date).toBe('2026-01-02');
   });
 
+  it('falls back to Pacific today for a nonexistent date instead of losing the warning', () => {
+    const result = Code.doUrlFetchWarningEvaluate_({
+      date: '2026-12-32', now: '2026-01-02T08:00:00Z',
+      entries: [{ name: 'a-gas', count: 10000 }],
+    });
+    expect(result.date).toBe('2026-01-02');
+    expect(result.newWarnings).toEqual([50]);
+  });
+
   it('claims each threshold once per Pacific date', () => {
     const first = Code.doUrlFetchWarningEvaluate_(
       { date: '2026-01-02', entries: [{ name: 'a-gas', count: 15000 }] });

@@ -100,7 +100,65 @@ export function createGroupChat(deps) {
     config, save, load, now, owner, verify, verifyRoute, call, sendRoute, nudge,
     checkLimit, resolveAttachments, attachmentLinks, readAgentReply,
     reportRateLimit = () => {}, reportUnconfirmed = () => {},
+    // Optional ze group store client (task 05). Null, or a room the
+    // flag does not enable, means the old Slack-only path unchanged.
+    ze = null, zeAggregateDelivery = null,
   } = deps;
+
+  // --- ze metadata callbacks (best effort, never blocking Slack) ---
+  // A ze failure is recorded as pending on the routing record and
+  // retried from scan/send/collect; the Slack write that already
+  // happened is never rolled back or repeated because of ze.
+  const zeOn = (room) => Boolean(ze && ze.enabledFor(room.id));
+  function zeWatch(room, settings, revive = false) {
+    if (!zeOn(room) || !room.ts) return;
+    if (room.ze?.watch === 'ok' && !revive) return;
+    try {
+      const reply = ze.watch(room.id, room.channel, room.ts);
+      room.ze = { ...room.ze, watch: 'ok', final: revive ? null : room.ze?.final,
+        headSeq: reply?.reconcile?.head_seq ?? room.ze?.headSeq ?? null };
+    } catch { room.ze = { ...room.ze, watch: 'pending' }; }
+    save(room);
+  }
+  function zeFinal(room, settings) {
+    if (!zeOn(room) || !room.ts || room.ze?.final === 'ok') return;
+    try {
+      const reply = ze.final(room.id, room.channel, room.ts);
+      room.ze = { ...room.ze, watch: 'ok', final: 'ok',
+        headSeq: reply?.reconcile?.head_seq ?? room.ze?.headSeq ?? null };
+    } catch { room.ze = { ...room.ze, final: 'pending' }; }
+    save(room);
+  }
+  function zeMessage(room, record, payload) {
+    if (!zeOn(room) || record.ze?.state === 'ok') return;
+    try {
+      const reply = ze.message(room.id, payload);
+      // If ze collected the Slack message first, its row keeps the
+      // slack:<channel>:<ts> client id; delivery must address that
+      // id, not the gas: id this POST used.
+      record.ze = { state: 'ok', seq: reply?.seq ?? null,
+        clientMessageId: reply?.client_message_id || payload.client_message_id };
+    } catch { record.ze = { state: 'pending' }; }
+    save(record);
+  }
+  function zeDelivery(room, record, clientMessageId, delivery, marker) {
+    if (!zeOn(room) || record.ze?.state !== 'ok') return;
+    try { ze.delivery(room.id, record.ze.clientMessageId || clientMessageId, delivery, marker); }
+    catch { /* monotonic on ze; the next state change retries */ }
+  }
+  const zeUserPayload = (room, message, body) => ({
+    room_id: room.id, channel_id: room.channel, slack_ts: message.ts,
+    thread_ts: room.ts, client_message_id: 'gas:' + message.id,
+    author: 'user', body, attachments: [], created_at: message.createdAt,
+    marker: 'msg:' + message.id,
+    delivery: zeAggregateDelivery ? zeAggregateDelivery(message.deliveries) : 'pending',
+  });
+  const zeRelayPayload = (room, relay, body) => ({
+    room_id: room.id, channel_id: room.channel, slack_ts: relay.ts,
+    thread_ts: room.ts, client_message_id: 'gas:' + relay.id,
+    author: relay.recipient, body, attachments: [], created_at: relay.createdAt,
+    marker: 'reply:' + relay.id, delivery: relay.state,
+  });
 
   function roomFor(id, channel) {
     const room = load('root', groupId(id));
@@ -192,6 +250,7 @@ export function createGroupChat(deps) {
     }
     const room = previous || { kind: 'root', id, title, channel: settings.channel, updatedAt: now() };
     rootFor(room);
+    zeWatch(room, settings);
     return { ok: true, group: groupPublicRoom(room) };
   }
 
@@ -248,6 +307,10 @@ export function createGroupChat(deps) {
       if (!message.ts) throw new Error('message submission unconfirmed; retry the same draft only');
       save(message);
     }
+    // New activity revives a finalized watch; the user row goes to
+    // ze while its body is still at hand (records never store it).
+    zeWatch(room, settings, room.ze?.final === 'ok');
+    zeMessage(room, message, zeUserPayload(room, message, sharedText));
     if (room.updatedAt < message.createdAt) {
       room.updatedAt = message.createdAt;
       save(room);
@@ -294,6 +357,10 @@ export function createGroupChat(deps) {
         save(message);
       }
     }
+    if (zeAggregateDelivery) {
+      zeDelivery(room, message, 'gas:' + message.id,
+        zeAggregateDelivery(message.deliveries), 'msg:' + message.id);
+    }
   }
 
   function projectUser(message, text) {
@@ -337,6 +404,8 @@ export function createGroupChat(deps) {
           if (relay?.ts) {
             groupStatus(slot, relay.state);
             if (relay.state === 'final' && !slot.finalAt) slot.finalAt = relay.createdAt;
+            zeMessage(room, relay, zeRelayPayload(room, relay, result.text));
+            zeDelivery(room, relay, 'gas:' + relay.id, relay.state, 'reply:' + relay.id);
             continue;
           }
           const marker = groupMark('reply', relayId);
@@ -359,15 +428,24 @@ export function createGroupChat(deps) {
           save(relay);
           groupStatus(slot, relay.state);
           if (relay.state === 'final' && !slot.finalAt) slot.finalAt = relay.createdAt;
+          zeMessage(room, relay, zeRelayPayload(room, relay, result.text));
           room.updatedAt = now();
           save(room);
         }
         slot.cursor = nextPage(page);
         save(entry);
+        if (zeAggregateDelivery) {
+          zeDelivery(room, entry, 'gas:' + entry.id,
+            zeAggregateDelivery(entry.deliveries), 'msg:' + entry.id);
+        }
       } catch (error) {
         reportRateLimit('reply_collection', error);
         // A later refresh can recover without resending.
       }
+    }
+    const deliveries = outgoing.flatMap((entry) => entry.deliveries || []);
+    if (deliveries.length && deliveries.every((d) => d.state === 'final' || d.state === 'failed')) {
+      zeFinal(room, settings);
     }
   }
 
@@ -385,6 +463,10 @@ export function createGroupChat(deps) {
     let adopted = 0;
     for (const room of roots) {
       try {
+        // Bounded ze retry: watch/final are metadata only, so the
+        // 15-minute scan can re-drive them without any body.
+        if (room.ze?.watch === 'pending') zeWatch(room, settings);
+        if (room.ze?.final === 'pending') zeFinal(room, settings);
         const rows = load('groupRows', room.id);
         const known = new Set(rows.filter((r) => r.ts).map((r) => r.ts));
         // Differential fetch: ask Slack only for messages after the
@@ -422,6 +504,8 @@ export function createGroupChat(deps) {
             deliveries: mentions.map((recipient) => ({ recipient, state: 'pending' })),
           };
           save(message);
+          zeWatch(room, settings, room.ze?.final === 'ok');
+          zeMessage(room, message, zeUserPayload(room, message, text));
           dispatch(room, message, text, settings, id);
           adopted++;
         }
@@ -515,6 +599,7 @@ export function createGroupChat(deps) {
       // Tombstone only: the Slack thread stays in the private channel,
       // but the group disappears from /ai and can no longer be read or
       // sent to. Records are kept so attachment references stay known.
+      zeFinal(room, settings);
       room.deleted = true;
       room.deletedAt = now();
       save(room);

@@ -1,5 +1,9 @@
 import { createGroupChat } from './groupChat.js';
 import {
+  createZeGroupClient, verifyZeCallback, zeAggregateDelivery, zeBackupSnapshot,
+  zeGroupConfig, zeRoomEnabled, zeVerifyBackup, zeViewerToken,
+} from './zeGroup.js';
+import {
   DEFAULT_APP,
   DEFAULT_KIND,
   DUET_ENGINE,
@@ -235,6 +239,13 @@ import {
  *                  files it still references
  *   PEER_API_TOKEN the other deployment's API_TOKEN, for the
  *                  peer check above; set manually, never in code
+ *   ZE_GROUP_ENABLED  exactly "true" enables the ze group store
+ *                  (task 05); anything else is the old Slack path
+ *   ZE_GROUP_BASE_URL https base GAS calls on ze (no trailing /)
+ *   ZE_GROUP_BROWSER_URL optional https base for /ai (default base)
+ *   ZE_GROUP_HMAC_SECRET shared GAS<->ze secret, 32+ chars; set
+ *                  manually here and in the ze secrets file
+ *   ZE_GROUP_ROOMS comma-separated room ids, or "*"; empty = none
  *
  * Run setup() once from the editor: it creates the spreadsheet and the
  * sheets, generates API_TOKEN and logs what to copy where.
@@ -548,9 +559,21 @@ const URLFETCH_DAILY_LIMIT_ = 20000;
 const URLFETCH_WARNING_THRESHOLDS_ = [50, 70, 85];
 const URLFETCH_WARNING_PREFIX_ = 'urlfetch_warning_';
 
+function isRealDate_(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value || '');
+  if (!match) return false;
+  const parsed = new Date(Date.UTC(+match[1], +match[2] - 1, +match[3]));
+  return parsed.getUTCFullYear() === +match[1]
+    && parsed.getUTCMonth() === +match[2] - 1
+    && parsed.getUTCDate() === +match[3];
+}
+
 function evaluateUrlFetchWarning_(input) {
   const source = input && typeof input === 'object' ? input : {};
-  const date = /^\d{4}-\d{2}-\d{2}$/.test(source.date || '')
+  // A shape-valid but nonexistent date (2026-12-32) must not reach
+  // the claim step: it used to throw after recording the warning as
+  // claimed, losing that warning forever. Fall back to Pacific today.
+  const date = isRealDate_(source.date)
     ? source.date
     : urlFetchPacificDate_(source.now ? new Date(source.now) : undefined);
   const entries = Array.isArray(source.entries) ? source.entries : [];
@@ -707,6 +730,35 @@ function sha256Hex(text) {
     Utilities.Charset.UTF_8,
   );
   return bytes.map((b) => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+}
+
+function hmacSha256Hex_(secret, text) {
+  const bytes = Utilities.computeHmacSha256Signature(String(text), String(secret));
+  return bytes.map((b) => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+}
+
+function base64Url_(text) {
+  return Utilities.base64EncodeWebSafe(String(text), Utilities.Charset.UTF_8)
+    .replace(/=+$/, '');
+}
+
+// GAS -> ze client. Calls go through meteredFetch_: they spend
+// UrlFetch like any other outbound call, so every call site is
+// event-driven or scan-bounded, never per browser reload.
+function zeClient_() {
+  return createZeGroupClient({
+    config: () => zeGroupConfig(getProp),
+    fetch: (url, params) => {
+      const init = { ...params, muteHttpExceptions: true };
+      if (init.method === 'get') delete init.payload;
+      const response = meteredFetch_(url, init);
+      return { status: response.getResponseCode(), text: response.getContentText() };
+    },
+    nowMs: () => Date.now(),
+    nonce: () => Utilities.getUuid().replace(/-/g, ''),
+    hmacHex: hmacSha256Hex_,
+    sha256Hex,
+  });
 }
 
 // Pure check of a decoded ID-token payload against the configured
@@ -3323,7 +3375,7 @@ function errorText_(e) {
 
 const GROUP_RECORDS_SHEET = 'group_chat_records';
 const GROUP_RECORD_HEADERS = ['key', 'record_json'];
-const GROUP_ACTIONS = ['group_list', 'group_create', 'group_read', 'group_snapshot', 'group_send', 'group_delete'];
+const GROUP_ACTIONS = ['group_list', 'group_create', 'group_read', 'group_snapshot', 'group_send', 'group_delete', 'group_ze_config', 'group_ze_backup', 'group_ze_restore'];
 const GROUP_SLACK_ENGINES = { muse: MUSE_SLACK_ENGINE, instinct: 'instinct', duet: DUET_ENGINE };
 
 function isGroupAction(action) {
@@ -3533,6 +3585,8 @@ function newGroupHandler(diagnose) {
       if (text.startsWith('（本回答）')) return { state: 'final', text: text.slice(5).trim() };
       return { state: 'reply', text };
     },
+    ze: zeClient_(),
+    zeAggregateDelivery,
     shouldCollect: (id) => {
       try {
         const cache = CacheService.getScriptCache();
@@ -3608,11 +3662,205 @@ function tombstoneAllGroups() {
   return count;
 }
 
+// --- ze group store actions (task 05) ---
+// group_ze_config is the browser's entry to reading from ze: owner
+// session (checked by the caller), no Slack call, no lock, and a
+// short-lived per-room viewer token. Flag off, room not enabled or
+// room unknown all answer enabled:false / not found so /ai stays on
+// the old group_read path. That is also the rollback.
+function zeRoomRecord_(args) {
+  const settings = groupConfig();
+  if (!settings) return { settings: null, room: null };
+  const room = groupRecordRows().find((row) => row.kind === 'root'
+    && row.id === args.groupId && row.channel === settings.channel && row.ts && !row.deleted);
+  return { settings, room: room || null };
+}
+
+function doGroupZeConfig(args) {
+  const { room } = zeRoomRecord_(args);
+  if (!room) throw new Error('group not found');
+  const config = zeGroupConfig(getProp);
+  if (!zeRoomEnabled(config, room.id)) return { ok: true, ze: { enabled: false } };
+  const minted = zeViewerToken(config, room.id, Date.now(), hmacSha256Hex_, base64Url_);
+  return {
+    ok: true,
+    ze: {
+      enabled: true, baseUrl: config.browserUrl, roomId: room.id,
+      token: minted.token, expiresAt: minted.expiresAt,
+    },
+    group: { id: room.id, title: room.title, updatedAt: room.updatedAt },
+  };
+}
+
+const ZE_BACKUP_FOLDER = 'ze-group-backups';
+const ZE_BACKUP_KEEP = 7;
+const ZE_BACKUP_MAX_PAGES = 100;
+
+function zeBackupFolder_(roomId, create) {
+  const apiFolders = DriveApp.getFoldersByName(API_FOLDER_NAME);
+  const api = apiFolders.hasNext() ? apiFolders.next()
+    : (create ? DriveApp.createFolder(API_FOLDER_NAME) : null);
+  if (!api) return null;
+  const subs = api.getFoldersByName(ZE_BACKUP_FOLDER);
+  const sub = subs.hasNext() ? subs.next() : (create ? api.createFolder(ZE_BACKUP_FOLDER) : null);
+  if (!sub) return null;
+  const rooms = sub.getFoldersByName(roomId);
+  if (rooms.hasNext()) return rooms.next();
+  return create ? sub.createFolder(roomId) : null;
+}
+
+function zeBackupFiles_(folder) {
+  const files = [];
+  const it = folder.getFiles();
+  while (it.hasNext()) files.push(it.next());
+  return files.sort((a, b) => String(b.getName()).localeCompare(String(a.getName())));
+}
+
+// Snapshot one room's ze ledger into Drive (API/ze-group-backups/
+// <room>/<stamp>.json, never shared). Bodies pass through GAS into
+// the owner's Drive file only; routing records stay body-free.
+// Explicit action or the daily trigger below; both flag-gated.
+function doGroupZeBackup(args) {
+  const { settings, room } = zeRoomRecord_(args);
+  if (!room) throw new Error('group not found');
+  const client = zeClient_();
+  if (!client.enabledFor(room.id)) throw new Error('ze group is not enabled for this room');
+  const messages = [];
+  let afterSeq = 0;
+  let headSeq = 0;
+  for (let page = 0; page < ZE_BACKUP_MAX_PAGES; page++) {
+    const reply = client.readPage(room.id, afterSeq, 200);
+    if (!reply) throw new Error('ze group is not enabled for this room');
+    messages.push(...reply.messages);
+    headSeq = reply.head_seq;
+    afterSeq = reply.next_seq;
+    if (!reply.has_more) break;
+    if (page === ZE_BACKUP_MAX_PAGES - 1) throw new Error('ze backup too large');
+  }
+  const createdAt = new Date().toISOString();
+  const snapshot = zeBackupSnapshot({
+    roomId: room.id, channelId: settings.channel, threadTs: room.ts,
+    createdAt, headSeq, messages,
+  }, sha256Hex);
+  const folder = zeBackupFolder_(room.id, true);
+  const name = createdAt.replace(/[:.]/g, '-') + '.json';
+  const file = folder.createFile(name, JSON.stringify(snapshot), 'application/json');
+  // Retention: keep the newest few, trash (never delete) the rest.
+  zeBackupFiles_(folder).slice(ZE_BACKUP_KEEP).forEach((old) => old.setTrashed(true));
+  return {
+    ok: true,
+    backup: {
+      id: file.getId(), name, createdAt, headSeq,
+      count: snapshot.count, sha256: snapshot.sha256,
+    },
+  };
+}
+
+// Restore a Drive snapshot into ze by idempotent upsert, oldest
+// first. Integrity (sha256, room, seq order) is verified before the
+// first write; a corrupt snapshot posts nothing. Manual only.
+function doGroupZeRestore(args) {
+  const { room } = zeRoomRecord_(args);
+  if (!room) throw new Error('group not found');
+  const client = zeClient_();
+  if (!client.enabledFor(room.id)) throw new Error('ze group is not enabled for this room');
+  const folder = zeBackupFolder_(room.id, false);
+  const files = folder ? zeBackupFiles_(folder) : [];
+  const file = args.backupId
+    ? files.find((f) => f.getId() === args.backupId)
+    : files[0];
+  if (!file) throw new Error('ze backup not found');
+  let snapshot;
+  try { snapshot = JSON.parse(file.getBlob().getDataAsString()); } catch { snapshot = null; }
+  if (!zeVerifyBackup(snapshot, room.id, sha256Hex)) throw new Error('ze backup is corrupt');
+  let applied = 0;
+  let duplicates = 0;
+  const conflicts = [];
+  for (const row of snapshot.messages) {
+    const { seq, ...message } = row;
+    try {
+      const reply = client.message(room.id, message);
+      if (reply?.duplicate) duplicates++; else applied++;
+    } catch { conflicts.push(seq); }
+  }
+  return {
+    ok: conflicts.length === 0,
+    restore: { backupId: file.getId(), count: snapshot.count, applied, duplicates, conflicts },
+  };
+}
+
+// Inbound ze -> GAS metadata callback (see zeGroup.js for the
+// envelope). Records head/final metadata on the room only; it never
+// fabricates agent delivery state and never reads Slack.
+function doZeGroupCallback(body) {
+  const event = verifyZeCallback(body, {
+    config: () => zeGroupConfig(getProp),
+    nowMs: () => Date.now(),
+    hmacHex: hmacSha256Hex_,
+    sha256Hex,
+    claimNonce: (nonce) => {
+      try {
+        const cache = CacheService.getScriptCache();
+        const key = 'ze-callback-nonce:' + nonce;
+        if (cache.get(key)) return false;
+        cache.put(key, '1', 600);
+        return true;
+      } catch { return false; } // no replay guard, no callback
+    },
+  });
+  if (!event) throw new Error('unauthorized');
+  const settings = groupConfig();
+  const room = settings && groupRecordRows().find((row) => row.kind === 'root'
+    && row.id === event.roomId && row.channel === settings.channel && !row.deleted);
+  if (!room) throw new Error('group not found');
+  const sheet = getSheet(GROUP_RECORDS_SHEET, GROUP_RECORD_HEADERS);
+  const { _row, ...payload } = room;
+  payload.ze = {
+    ...payload.ze,
+    ...(event.headSeq != null ? { headSeq: event.headSeq } : {}),
+    ...(event.type === 'final' ? { final: 'ok' } : {}),
+    callbackAt: new Date().toISOString(),
+  };
+  sheet.getRange(_row, 2).setValue(JSON.stringify(payload));
+  return { ok: true, room_id: event.roomId, head_seq: event.headSeq };
+}
+
+const ZE_BACKUP_HANDLER = 'backupZeGroups';
+function ensureZeBackupTrigger() {
+  try {
+    if (!zeGroupConfig(getProp)) return;
+    const exists = ScriptApp.getProjectTriggers()
+      .some((t) => t.getHandlerFunction() === ZE_BACKUP_HANDLER);
+    if (!exists) {
+      ScriptApp.newTrigger(ZE_BACKUP_HANDLER).timeBased().everyDays(1).atHour(4).create();
+    }
+  } catch { /* trigger setup must not break requests */ }
+}
+
+// Daily Drive backup of every flag-enabled room. Inert while the
+// flag is off; one room's failure never stops the others, and the
+// log carries counts only.
+export function backupZeGroups() {
+  try {
+    const config = zeGroupConfig(getProp);
+    if (!config) return { ok: true, backedUp: 0, skipped: true };
+    let backedUp = 0;
+    let failed = 0;
+    for (const row of groupRecordRows()) {
+      if (row.kind !== 'root' || !row.ts || row.deleted || !zeRoomEnabled(config, row.id)) continue;
+      try { doGroupZeBackup({ groupId: row.id }); backedUp++; } catch { failed++; }
+    }
+    Logger.log({ message: 'ai_ze_backup backedUp=' + backedUp + ' failed=' + failed });
+    return { ok: failed === 0, backedUp, failed };
+  } finally { flushUrlFetchCountOnExit_(); }
+}
+
 function doGroupAction(args) {
   if ((args.app != null && args.app !== '' && args.app !== DEFAULT_APP)
     || (args.kind != null && args.kind !== '' && args.kind !== 'chat')) {
     throw new Error('group chats are only available in /ai');
   }
+  if (args.action === 'group_ze_config') return doGroupZeConfig(args);
   const diagnose = groupDiagnostics(args.action);
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) {
@@ -3621,6 +3869,9 @@ function doGroupAction(args) {
   }
   try {
     ensureGroupScanTrigger();
+    ensureZeBackupTrigger();
+    if (args.action === 'group_ze_backup') return doGroupZeBackup(args);
+    if (args.action === 'group_ze_restore') return doGroupZeRestore(args);
     return newGroupHandler(diagnose)(args.action, args);
   } catch (error) {
     if (slackRateLimits.has(error)) diagnose('request', 'upstream_rate_limited');
@@ -3782,6 +4033,9 @@ function doPost_(e) {
         if (!validateSession(body.sessionToken)) return fail(new Error('unauthorized'));
         return jsonOut(doGroqKey());
       }
+      if (body.action === 'ze_group_callback') {
+        return jsonOut(doZeGroupCallback(body));
+      }
       if (isGroupAction(body.action)) {
         if (!validateSession(body.sessionToken)) return fail(new Error('unauthorized'));
         return jsonOut(doGroupAction(body));
@@ -3856,4 +4110,4 @@ export function setup() {
   Logger.log('GROQ_MODEL: ' + (getProp('GROQ_MODEL') || GROQ_DEFAULT_MODEL));
 }
 
-export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isOwnerAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, URLFETCH_FLUSH_MIN_PENDING_, GROUP_SCAN_INTERVAL_MINUTES, GROUP_SCAN_MIN_INTERVAL_MS, GROUP_SCAN_LAST_AT_PROPERTY, ensureGroupScanTrigger, claimGroupScanSlot_, isUrlFetchQuotaError_, evaluateUrlFetchWarning_, claimUrlFetchWarnings_, doUrlFetchWarningEvaluate_, URLFETCH_DAILY_LIMIT_, URLFETCH_WARNING_THRESHOLDS_ };
+export { ensureColumns, readColumn, doUpload, doUploadChunk, getChunksFolder, assembleChunkedVideo, DRIVE_RESUMABLE_URL, MAX_VIDEO_CHUNK_BYTES, MAX_VIDEO_CHUNKS, CHUNKS_FOLDER_NAME, CHUNK_DONE_CACHE_TTL_SECONDS, resolveOutgoingAttachments, textWithAttachmentLinks, UPLOAD_ALLOWED_TYPES, gmailBridgeCall, doAsk, doAnswer, doResult, doList, doRename, doDeleteRequest, doDeleteAll, previewOf, MAX_TITLE_LENGTH, doRss, buildRssXml, xmlEscape, rfc822, isRssAuthorized, isAuthorized, isAuthenticated, isOwnerAuthenticated, isAllowedIdTokenPayload, verifyIdToken, issueSession, validateSession, sha256Hex, subjectFor, syncPollingTrigger, hasPendingRequests, hasCollectableRequests, purgeOldRows, ensureCleanupTrigger, referencedAttachmentIds, peerReferencedAttachmentIds, doAttachmentIds, CLEANUP_HANDLER, ORPHAN_CLEANUP_MAX_PER_RUN, ORPHAN_GRACE_HOURS, ORPHAN_CLEANUP_INTERVAL_HOURS, saveTransferredAttachments, saveSlackImageAttachments, parseAttachments, trashAttachmentFiles, getAttachmentsFolder, API_FOLDER_NAME, ATTACHMENTS_FOLDER_NAME, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ATTACHMENT_BYTES, MAX_VIDEOS_PER_MESSAGE, MAX_VIDEO_BYTES, UPLOAD_ALLOWED_VIDEO_TYPES, checkVideoCount, TIMEOUT_MINUTES, TIMEOUT_COLLECT_HOURS, RETENTION_DAYS, MAX_PROMPT_LENGTH, INSTINCT_MAX_PROMPT_LENGTH, DAILY_ASK_LIMIT, SESSION_TTL_MS, isGroqAuthorized, validateGroqRequest, answerPrompt, callGroq, fetchGroqCompletion, buildCacheKey, parseCachedResponse, doGroqAsk, doGroqAnswer, doInstinctAsk, doInstinctAnswer, doSlackAsk, doSlackAnswer, isSlackEngine, MUSE_SLACK_ENGINE, MUSE_SLACK_REPLY_PREFIX, slackReplyText, collectSlackReplies, slackCall, parseSlackMcpBody, slackMcpMessageTs, collectInstinctReplies, isCollectableRequest, INSTINCT_COLLECT_MINUTES, INSTINCT_COLLECT_HOURS, INSTINCT_WARM_COLLECT_EVERY_MINUTES, ON_READ_COLLECT_MIN_INTERVAL_MS, SESSION_VALID_CACHE_TTL_SECONDS, doGroqKey, doRegister, storeGroqExchange, appendGroqExchange, engineOf, appOf, DEFAULT_APP, kindOf, normalizeKind, TRANSLATE_MARKER, GROQ_MAX_PROMPT_LENGTH, GROQ_DEFAULT_MODEL, GROQ_ALLOWED_MODELS, resolveGroqModel, doReport, isReportAuthorized, reportRecipient, isShareLoginAuthorized, doIssueShareLink, SHARE_LINK_TTL_MS, meteredFetch_, meteredFetchAll_, recordUrlFetch_, urlFetchPacificDate_, urlFetchStats_, flushUrlFetchCount_, flushUrlFetchCountOnExit_, URLFETCH_FLUSH_MIN_PENDING_, GROUP_SCAN_INTERVAL_MINUTES, GROUP_SCAN_MIN_INTERVAL_MS, GROUP_SCAN_LAST_AT_PROPERTY, ensureGroupScanTrigger, claimGroupScanSlot_, isUrlFetchQuotaError_, evaluateUrlFetchWarning_, claimUrlFetchWarnings_, doUrlFetchWarningEvaluate_, doGroupZeConfig, doGroupZeBackup, doGroupZeRestore, doZeGroupCallback, ensureZeBackupTrigger, ZE_BACKUP_HANDLER, hmacSha256Hex_, URLFETCH_DAILY_LIMIT_, URLFETCH_WARNING_THRESHOLDS_ };
