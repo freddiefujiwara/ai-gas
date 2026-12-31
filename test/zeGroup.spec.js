@@ -278,6 +278,35 @@ describe('group flow with ze flag', () => {
     expect(root.ze.headSeq).toBe(42);
   });
 
+  it('acknowledges authenticated callbacks to deleted rooms without changing records or calling Slack', () => {
+    enableZe();
+    expect(api({ action: 'group_create', clientGroupId: ROOM, title: 't' }).ok).toBe(true);
+    expect(api({ action: 'group_delete', groupId: ROOM }).ok).toBe(true);
+    const rows = JSON.stringify(f.sheets.group_chat_records.rows);
+    const calls = f.calls.length;
+    const signed = (type, nonce, roomId = ROOM) => {
+      const eventJson = JSON.stringify({ type, room_id: roomId, head_seq: 44 });
+      const timestamp = Math.floor(Date.now() / 1000);
+      return {
+        action: 'ze_group_callback', timestamp, nonce, event_json: eventJson,
+        signature: hmacHex(SECRET, zeCanonical('POST', 'ze_group_callback', timestamp, nonce, sha256Hex(eventJson))),
+      };
+    };
+    const post = (body) => JSON.parse(doPost({ postData: { contents: JSON.stringify(body) } }).text);
+    const final = signed('final', 'deleted-final-0123456789');
+    expect(post(final)).toEqual({ ok: true, ignored: 'deleted', room_id: ROOM, head_seq: 44 });
+    expect(post(final)).toMatchObject({ ok: false, error: 'unauthorized' });
+    expect(post(signed('head', 'deleted-head-0123456789'))).toMatchObject({ ok: true, ignored: 'deleted' });
+    expect(post({ ...signed('final', 'deleted-forged-0123456789'), signature: '0'.repeat(64) }))
+      .toMatchObject({ ok: false, error: 'unauthorized' });
+    f.settings.ZE_GROUP_ROOMS = '*';
+    expect(post(signed('final', 'unknown-final-0123456789', 'c'.repeat(32))))
+      .toMatchObject({ ok: false, error: 'group not found' });
+    expect(JSON.stringify(f.sheets.group_chat_records.rows)).toBe(rows);
+    expect(f.calls).toHaveLength(calls);
+    expect(api({ action: 'group_read', groupId: ROOM }, 'GET').ok).toBe(false);
+  });
+
   it('backs up to Drive with a manifest and restores by upsert', () => {
     const rows = [1, 2].map((seq) => ({
       seq, room_id: ROOM, channel_id: 'CGROUP', slack_ts: '179849573' + seq + '.000001',
