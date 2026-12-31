@@ -3680,7 +3680,9 @@ function doGroupZeConfig(args) {
   const { room } = zeRoomRecord_(args);
   if (!room) throw new Error('group not found');
   const config = zeGroupConfig(getProp);
-  if (!zeRoomEnabled(config, room.id)) return { ok: true, ze: { enabled: false } };
+  // A rollout flag alone does not mean ze has registered/backfilled the room.
+  // Keep the Slack/GAS reader available while the signed watch is being retried.
+  if (!zeRoomEnabled(config, room.id) || room.ze?.watch !== 'ok') return { ok: true, ze: { enabled: false } };
   const minted = zeViewerToken(config, room.id, Date.now(), hmacSha256Hex_, base64Url_);
   return {
     ok: true,

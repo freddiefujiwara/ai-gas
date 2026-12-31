@@ -465,7 +465,9 @@ export function createGroupChat(deps) {
       try {
         // Bounded ze retry: watch/final are metadata only, so the
         // 15-minute scan can re-drive them without any body.
-        if (room.ze?.watch === 'pending') zeWatch(room, settings);
+        // Rooms born before rollout, or after a failed registration, are
+        // explicitly registered once before switching their viewer to ze.
+        if (zeOn(room) && room.ze?.watch !== 'ok') zeWatch(room, settings);
         if (room.ze?.final === 'pending') zeFinal(room, settings);
         const rows = load('groupRows', room.id);
         const known = new Set(rows.filter((r) => r.ts).map((r) => r.ts));

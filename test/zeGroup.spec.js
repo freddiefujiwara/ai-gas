@@ -260,6 +260,27 @@ describe('group flow with ze flag', () => {
     expect(api({ action: 'group_ze_config', groupId: 'c'.repeat(32) }).ok).toBe(false);
   });
 
+  it('all-room rollout keeps GAS fallback until watch registration succeeds; scan registers old and failed rooms', () => {
+    // Room was created before the feature flag.
+    expect(api({ action: 'group_create', clientGroupId: ROOM, title: 't' }).ok).toBe(true);
+    enableZe(() => ({ status: 503, body: { ok: false, error: 'unavailable' } }));
+    f.settings.ZE_GROUP_ROOMS = '*';
+    const before = f.calls.length;
+    expect(api({ action: 'group_ze_config', groupId: ROOM }).ze).toEqual({ enabled: false });
+    expect(f.calls).toHaveLength(before);
+    expect(scanGroupMentions().ok).toBe(true);
+    expect(api({ action: 'group_ze_config', groupId: ROOM }).ze).toEqual({ enabled: false });
+    enableZe();
+    f.settings.ZE_GROUP_ROOMS = '*';
+    delete f.settings.GROUP_SCAN_LAST_AT_MS;
+    expect(scanGroupMentions().ok).toBe(true);
+    expect(api({ action: 'group_ze_config', groupId: ROOM }).ze.enabled).toBe(true);
+    const count = zeCalls().filter((c) => c.url.endsWith('/watch')).length;
+    delete f.settings.GROUP_SCAN_LAST_AT_MS;
+    expect(scanGroupMentions().ok).toBe(true);
+    expect(zeCalls().filter((c) => c.url.endsWith('/watch'))).toHaveLength(count);
+  });
+
   it('inbound callback records head metadata and rejects replay', () => {
     enableZe();
     api({ action: 'group_create', clientGroupId: ROOM, title: 't' });
