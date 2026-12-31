@@ -72,3 +72,54 @@ jobs:
               -V "${{ steps.version.outputs.ver }}" \
               -d "Auto deploy from Node CI"
           fi
+
+  deploy-staging:
+    needs: test
+    if: ${{ github.ref != 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ai-gas-staging
+      cancel-in-progress: false
+    env:
+      STAGING_SCRIPT_ID: ${{ secrets.STAGING_SCRIPT_ID }}
+      STAGING_DEPLOYMENT_ID: ${{ secrets.STAGING_DEPLOYMENT_ID }}
+      PRODUCTION_DEPLOYMENT_ID: ${{ secrets.DEPLOYMENT_ID }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Verify isolated staging target
+        run: |
+          set -eu
+          test -n "$STAGING_SCRIPT_ID" && test -n "$STAGING_DEPLOYMENT_ID"
+          test "$STAGING_SCRIPT_ID" != "$(jq -r .scriptId .clasp.json)"
+          test "$STAGING_DEPLOYMENT_ID" != "$PRODUCTION_DEPLOYMENT_ID"
+          jq --arg id "$STAGING_SCRIPT_ID" '.scriptId = $id' .clasp.json > .clasp.json.tmp
+          mv .clasp.json.tmp .clasp.json
+
+      - name: Install and build
+        run: |
+          npm install
+          npm run build
+          npm i -g @google/clasp
+
+      - name: Write clasp credentials
+        env:
+          CLASPRC_JSON: ${{ secrets.CLASPRC_JSON }}
+        run: |
+          umask 077
+          printf '%s' "$CLASPRC_JSON" > ~/.clasprc.json
+
+      - name: Push dist to Apps Script (staging)
+        run: clasp push --force
+
+      - name: Create version and deploy to existing staging URL
+        run: |
+          set -eu
+          OUT=$(clasp create-version "Auto deploy from Node CI (staging)")
+          VER=$(echo "$OUT" | grep -Eo '[0-9]+' | tail -1)
+          test -n "$VER"
+          clasp update-deployment "$STAGING_DEPLOYMENT_ID" -V "$VER" -d "Auto deploy from Node CI (staging)"

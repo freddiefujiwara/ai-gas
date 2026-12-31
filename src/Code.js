@@ -3811,8 +3811,11 @@ function doZeGroupCallback(body) {
   if (!event) throw new Error('unauthorized');
   const settings = groupConfig();
   const room = settings && groupRecordRows().find((row) => row.kind === 'root'
-    && row.id === event.roomId && row.channel === settings.channel && !row.deleted);
+    && row.id === event.roomId && row.channel === settings.channel);
   if (!room) throw new Error('group not found');
+  // A durable tombstone means this room will never consume further callbacks.
+  // Acknowledge authenticated retries without reviving or modifying the room.
+  if (room.deleted) return { ok: true, ignored: 'deleted', room_id: event.roomId, head_seq: event.headSeq };
   const sheet = getSheet(GROUP_RECORDS_SHEET, GROUP_RECORD_HEADERS);
   const { _row, ...payload } = room;
   payload.ze = {
